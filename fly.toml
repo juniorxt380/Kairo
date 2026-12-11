@@ -1,6 +1,9 @@
-# Fly.io: crea el volumen antes del primer despliegue:
-#   fly volumes create kairo_data --size 1
-app = "kairo"
+# KAIRO en Fly.io — modo PAPEL (no firma ni envía transacciones reales).
+# Despliegue de un paso:  bash deploy/deploy-fly.sh   (ver DEPLOY.md)
+#
+# Secretos (NO van aquí): TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID se cargan con `fly secrets`
+# desde variables de entorno por deploy/deploy-fly.sh.
+app = "kairo-paper-juniorxt380"
 primary_region = "mia"
 
 [build]
@@ -11,18 +14,34 @@ primary_region = "mia"
   KAIRO_DATA_DIR = "/app/data"
   KAIRO_HEALTH_HOST = "0.0.0.0"
   KAIRO_HEALTH_PORT = "3098"
+  # Filtros integrados (valores por defecto, explícitos para que se vean):
+  KAIRO_ONLY_PUMP_SUFFIX = "true"          # solo contratos que terminan en "pump"
+  KAIRO_LAYER2_SUPPLY_TRIGGER_PCT = "5"    # >= 5 % de suministro en pool => verificación de capa 2 (no bloquea)
+  # Opcional (como secreto, no aquí): KAIRO_SOLANA_RPC_URL para suministro total, firmante del migrador y mismo slot.
 
-[mounts]
+# Volumen persistente: libro trades.json, heartbeat y log. UN solo volumen => UNA sola máquina.
+[[mounts]]
   source = "kairo_data"
   destination = "/app/data"
+  initial_size = "1gb"
 
-# Sin [http_service]: KAIRO no necesita ser público. /health se consulta con
-#   fly ssh console -C "node -e \"fetch('http://127.0.0.1:3098/health').then(r=>r.text()).then(console.log)\""
-# o con `fly proxy 3098:3098`.
+# Siempre encendido: nunca se detiene por falta de tráfico y siempre hay 1 máquina corriendo.
+[http_service]
+  internal_port = 3098
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    grace_period = "20s"
+    interval = "30s"
+    timeout = "5s"
+    method = "GET"
+    path = "/health"
 
 [[restart]]
   policy = "always"
-  retries = 10
 
 [[vm]]
   size = "shared-cpu-1x"

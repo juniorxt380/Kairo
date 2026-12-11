@@ -1,0 +1,17 @@
+data
+node_modules
+test
+.git
+.gitignore
+*.md
+deploy/install-vps.sh
+deploy/kairo.service
+deploy/kairo.logrotate
+fly.toml
+railway.json
+docker-compose.yml
+.env
+.env.*
+audit
+audit-telegram-*
+deploy/deploy-fly.sh

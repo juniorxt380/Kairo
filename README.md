@@ -57,7 +57,7 @@ bajadas graduales de dumps en un bloque), `peakPrice`, `peakPnlPct`, `trailingAc
 
 **Entrada** (todas obligatorias; en el log quedan todas las razones de rechazo):
 - Aceleración = `vol5m / (vol1h / 12)`, válida en `4 ≤ x < 12`. Sin volumen de la hora → `NO_HOURLY_VOLUME_BASELINE`.
-  El 12,00× falso (`vol5m ≥ vol1h`) y todo lo que sea ≥ 12× → `ACCELERATION_TOO_HIGH_OR_FAKE_12X`.
+  El 12,00× falso (`vol5m ≥ vol1h`) y todo lo que sea ≥ 12× → `ACCEL_CAPPED_12X`.
 - Liquidez ≥ 300 × $250 = $75.000.
 - Precio desde la alerta estrictamente entre −10 % y +2 %.
 - Fecha del pool **de DexScreener** obligatoria (Gecko no la rellena) y pool con al menos 1 hora.
@@ -105,6 +105,10 @@ anteriores (`STOP_LOSS_8PCT`, etc.).
 | `KAIRO_OFFLINE` | `1` = no consulta la red (pruebas) |
 | `KAIRO_MIN_BUY_RATIO` | `0.65` |
 | `KAIRO_MIN_M5_BUYS` | `10` |
+| `KAIRO_ONLY_PUMP_SUFFIX` | `true` = solo contratos que terminan en `pump` (rechazo `NOT_PUMP_CONTRACT`) |
+| `KAIRO_MIN_LIQUIDITY_USD` / `KAIRO_LIQ_MULT` | `0` (usa multiplicador) / `300` ⇒ piso `$75.000` = control de ejecución |
+| `KAIRO_LAYER2_SUPPLY_TRIGGER_PCT` | `5` = suministro en pool >= 5 % dispara verificación de capa 2 (nunca bloquea) |
+| `KAIRO_SOLANA_RPC_URL` / `KAIRO_RPC_TIMEOUT_MS` / `KAIRO_RPC_MAX_PAGES` | vacío (migrador y mismo slot quedan `null`) / `4000` / `5` |
 | `KAIRO_TRAILING_ACTIVATE_PCT` / `KAIRO_TRAILING_FLOOR_PCT` / `KAIRO_TRAILING_DROP_PCT` | `20` / `2.5` / `12` |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | vacíos = alertas de Telegram desactivadas. **Nunca** los escribas en el código |
 | `KAIRO_TELEGRAM_TIMEOUT_MS` | `5000` |

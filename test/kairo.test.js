@@ -21,7 +21,7 @@ const bog = (hh, mm = 0) => Date.UTC(2026, 11, 3, hh + 5, mm); // 3 dic 2026
 const NOON = bog(12, 0);
 
 const goodCandidate = (over = {}) => ({
-  contract: "0xABCdef0000000000000000000000000000000001",
+  contract: "9xAbCdEf1234567890GhIjKlMnOpQrStUvWxYz11pump",
   symbol: "TEST",
   poolAddress: "0xpool1",
   chainId: "base",
@@ -55,10 +55,10 @@ test("aceleración: 12,00× falso (vol5m === vol1h) y 15× se rechazan", () => {
   const fake = checkAcceleration(1000, 1000);
   assert.equal(fake.acceleration, 12);
   assert.equal(fake.ok, false);
-  assert.equal(fake.reason, "ACCELERATION_TOO_HIGH_OR_FAKE_12X");
+  assert.equal(fake.reason, "ACCEL_CAPPED_12X");
   const a15 = checkAcceleration(1500, 1200);
   assert.equal(a15.acceleration, 15);
-  assert.equal(a15.reason, "ACCELERATION_TOO_HIGH_OR_FAKE_12X");
+  assert.equal(a15.reason, "ACCEL_CAPPED_12X");
   assert.equal(checkAcceleration(1300, 1200).ok, false); // vol5m > vol1h
 });
 test("aceleración: ráfaga de 5 min sin volumen de hora (0, null, undefined) se rechaza", () => {
@@ -138,10 +138,10 @@ test("horario: independiente de la zona horaria del servidor (TZ distinta)", () 
 
 // ───────── Recompra
 test("no recompra el mismo contrato (mayúsculas/minúsculas y espacios distintos)", () => {
-  const trades = [{ contract: "0xABCdef0000000000000000000000000000000001", status: "closed" }];
-  assert.equal(checkNoRebuy(" 0xabcDEF0000000000000000000000000000000001 ", trades).reason, "CONTRACT_ALREADY_TRADED");
+  const trades = [{ contract: "9xAbCdEf1234567890GhIjKlMnOpQrStUvWxYz11pump", status: "closed" }];
+  assert.equal(checkNoRebuy(" 9XABCDEF1234567890ghijklmnopqrstuvwxyz11pump ", trades).reason, "CONTRACT_ALREADY_TRADED");
   assert.equal(checkNoRebuy("0xother", trades).ok, true);
-  const ev = evaluateEntry(goodCandidate({ contract: "0XABCDEF0000000000000000000000000000000001" }), { nowMs: NOON, trades });
+  const ev = evaluateEntry(goodCandidate({ contract: " 9XABCDEF1234567890ghijklmnopqrstuvwxyz11pump " }), { nowMs: NOON, trades });
   assert.ok(ev.reasons.includes("CONTRACT_ALREADY_TRADED"));
 });
 
@@ -675,7 +675,7 @@ test("telegram: alerta de compra con [PAPER], ticker, contrato corto, entrada, t
   const b = f.calls[0].body;
   assert.equal(b.chat_id, "-1001234567890");
   assert.equal(typeof b.chat_id, "string");
-  assert.match(b.text, /\[PAPER\] COMPRA TEST \(0xABCd…0001\)/);
+  assert.match(b.text, /\[PAPER\] COMPRA TEST \(9xAbCd…pump\)/);
   assert.match(b.text, /Entrada: 1 USD/);
   assert.match(b.text, /Tamaño: \$250/);
   assert.match(b.text, /Liquidez: \$100,000/);
@@ -810,4 +810,238 @@ test("integración: con Telegram configurado (valores falsos) /health dice teleg
     try { sup.kill("SIGTERM"); } catch {}
     assert.equal(await supExit, 0);
   }
+});
+
+// ═════════════ Filtros de despliegue: pump, 12×, piso $75k, capa 2 y telemetría de entrada ═════════════
+import {
+  checkPumpContract, buildEntryTelemetry, buildLayer2Verification, fetchSolanaEntryOnchain, isSolQuote, WSOL_MINT,
+} from "../kairo.js";
+
+const PUMP_OK = "9xAbCdEf1234567890GhIjKlMnOpQrStUvWxYz11pump";
+const pumpPair = (over = {}) => ({
+  chainId: "solana", dexId: "pumpswap", pairAddress: "PoolAddr111111111111111111111111111111111",
+  baseToken: { address: PUMP_OK, symbol: "TEST" }, quoteToken: { address: WSOL_MINT, symbol: "SOL" },
+  priceUsd: "0.00004", fdv: 40_000_000, liquidity: { usd: 120_000, base: 2_500_000_000 / 1000, quote: 350 },
+  volume: { m5: 500, h1: 1200 }, priceChange: { m5: 5, h1: 20 }, txns: { m5: { buys: 20, sells: 5 } },
+  pairCreatedAt: NOON - 3 * H, ...over,
+});
+const withTelemetry = (candOver = {}, onchain = null, rules = RULES) => {
+  const c = goodCandidate({ contract: PUMP_OK, fdv: 40_000_000, priceUsd: 1, alertPrice: 1, liquidityBase: 2_000_000, poolSol: 350, ...candOver });
+  const ev = evaluateEntry(c, { nowMs: NOON, rules });
+  return { c, ev, trade: ev.pass ? createTrade(c, ev, { nowMs: NOON, rules, onchain }) : null };
+};
+
+test("pump: acepta contratos que terminan en 'pump' (sensible a mayúsculas) y rechaza el resto con NOT_PUMP_CONTRACT", () => {
+  assert.equal(checkPumpContract(PUMP_OK).ok, true);
+  for (const bad of ["9xAbCdEf1234567890GhIjKlMnOpQrStUvWxYz1111", "9xAbCdEf1234567890GhIjKlMnOpQrStUvWxYzPUMP", "9xAbCdEf1234567890GhIjKlMnOpQrStUvWxYz11pumpX", "0xABC", "", null, undefined]) {
+    const r = checkPumpContract(bad);
+    assert.equal(r.ok, false, String(bad));
+    assert.equal(r.reason, "NOT_PUMP_CONTRACT");
+  }
+  const ev = evaluateEntry(goodCandidate({ contract: "9xAbCdEf1234567890GhIjKlMnOpQrStUvWxYz1111" }), { nowMs: NOON });
+  assert.equal(ev.pass, false);
+  assert.deepEqual(ev.reasons, ["NOT_PUMP_CONTRACT"]);
+  assert.equal(evaluateEntry(goodCandidate(), { nowMs: NOON }).pass, true);
+});
+test("pump: KAIRO_ONLY_PUMP_SUFFIX es configurable (defecto true) y KAIRO_ONLY_PUMP_SUFFIX=false lo desactiva", () => {
+  assert.equal(RULES.onlyPumpSuffix, true);
+  assert.equal(rulesFromEnv({}).onlyPumpSuffix, true);
+  for (const v of ["false", "0", "no", "off", "FALSE"]) assert.equal(rulesFromEnv({ KAIRO_ONLY_PUMP_SUFFIX: v }).onlyPumpSuffix, false, v);
+  assert.equal(rulesFromEnv({ KAIRO_ONLY_PUMP_SUFFIX: "basura" }).onlyPumpSuffix, true);
+  const off = rulesFromEnv({ KAIRO_ONLY_PUMP_SUFFIX: "false" });
+  assert.equal(evaluateEntry(goodCandidate({ contract: "0xNoPump" }), { nowMs: NOON, rules: off }).pass, true);
+});
+
+test("aceleración 12,0×: bloqueo duro ACCEL_CAPPED_12X (12,00× topeado, 12,0001× y 30×); 11,99× pasa; < 4× sigue rechazado", () => {
+  for (const [v5, v1h] of [[1000, 1000], [1200, 1200], [1201, 1200], [3000, 1200], [5000, 5000]]) {
+    const r = checkAcceleration(v5, v1h);
+    assert.equal(r.ok, false);
+    assert.equal(r.reason, "ACCEL_CAPPED_12X");
+    assert.ok(r.acceleration >= 12);
+  }
+  assert.equal(checkAcceleration(1199, 1200).ok, true);
+  assert.equal(checkAcceleration(399, 1200).reason, "ACCELERATION_BELOW_4X");
+  const ev = evaluateEntry(goodCandidate({ vol5m: 1000, vol1h: 1000 }), { nowMs: NOON });
+  assert.equal(ev.pass, false);
+  assert.ok(ev.reasons.includes("ACCEL_CAPPED_12X"));
+});
+
+test("piso de liquidez $75k = control de ejecución: executionControl {minLiquidityUsd, liquidityUsd, passed} en la evaluación y en la operación", () => {
+  const { ev, trade } = withTelemetry({ liquidityUsd: 75_000 });
+  assert.equal(ev.pass, true);
+  assert.deepEqual(ev.metrics.executionControl, { minLiquidityUsd: 75_000, liquidityUsd: 75_000, passed: true });
+  assert.deepEqual(trade.executionControl, { minLiquidityUsd: 75_000, liquidityUsd: 75_000, passed: true });
+  const low = evaluateEntry(goodCandidate({ liquidityUsd: 74_999 }), { nowMs: NOON });
+  assert.equal(low.pass, false);
+  assert.ok(low.reasons.includes("LIQUIDITY_BELOW_300X"));
+  assert.deepEqual(low.metrics.executionControl, { minLiquidityUsd: 75_000, liquidityUsd: 74_999, passed: false });
+});
+test("piso de liquidez: configurable con KAIRO_LIQ_MULT y KAIRO_MIN_LIQUIDITY_USD (el absoluto manda)", () => {
+  assert.equal(RULES.minLiquidityUsd, 0);
+  assert.equal(checkLiquidity(100_000, 250, rulesFromEnv({ KAIRO_LIQ_MULT: "400" })).ok, true);
+  assert.equal(checkLiquidity(99_999, 250, rulesFromEnv({ KAIRO_LIQ_MULT: "400" })).minLiquidityUsd, 100_000);
+  const abs = rulesFromEnv({ KAIRO_MIN_LIQUIDITY_USD: "50000", KAIRO_LIQ_MULT: "400" });
+  assert.equal(checkLiquidity(50_000, 250, abs).ok, true);
+  assert.equal(checkLiquidity(49_999, 250, abs).minLiquidityUsd, 50_000);
+});
+
+test("capa 2: suministro en pool >= 5% marca layer2Verification.triggered=true, autoBlocked=false y NO rechaza la entrada", () => {
+  // 2.000.000 fichas en pool / (fdv 40M ÷ precio 1 = 40M fichas) = 5,0 %
+  const { ev, trade } = withTelemetry({ liquidityBase: 2_000_000 });
+  assert.equal(ev.pass, true, "el 5% nunca bloquea");
+  assert.deepEqual(ev.reasons, []);
+  const l2 = trade.layer2Verification;
+  assert.equal(l2.triggered, true);
+  assert.equal(l2.thresholdPct, 5);
+  assert.equal(l2.supplyPctObserved, 5);
+  assert.equal(l2.autoBlocked, false);
+  assert.equal(l2.status, "pending_layer2_check");
+  assert.ok("migratorSigner" in l2.checks && "sameSlotBuyer" in l2.checks);
+  assert.equal(trade.status, "open");
+});
+test("capa 2: < 5% no dispara (not_required); sin dato de suministro tampoco dispara y supplyPctObserved es null", () => {
+  const below = withTelemetry({ liquidityBase: 1_999_999 }).trade.layer2Verification;
+  assert.equal(below.triggered, false);
+  assert.equal(below.status, "not_required");
+  assert.equal(below.autoBlocked, false);
+  const nodata = withTelemetry({ liquidityBase: undefined, fdv: undefined }).trade.layer2Verification;
+  assert.equal(nodata.triggered, false);
+  assert.equal(nodata.supplyPctObserved, null);
+  assert.equal(nodata.autoBlocked, false);
+  const hi = withTelemetry({ liquidityBase: 20_000_000 }); // 50 %
+  assert.equal(hi.ev.pass, true);
+  assert.equal(hi.trade.layer2Verification.triggered, true);
+  assert.equal(hi.trade.layer2Verification.autoBlocked, false);
+});
+test("capa 2: umbral configurable con KAIRO_LAYER2_SUPPLY_TRIGGER_PCT", () => {
+  assert.equal(RULES.layer2SupplyTriggerPct, 5);
+  const r10 = rulesFromEnv({ KAIRO_LAYER2_SUPPLY_TRIGGER_PCT: "10" });
+  assert.equal(r10.layer2SupplyTriggerPct, 10);
+  const l2 = withTelemetry({ liquidityBase: 2_000_000 }, null, r10).trade.layer2Verification;
+  assert.equal(l2.triggered, false);
+  assert.equal(l2.thresholdPct, 10);
+});
+test("capa 2: la alerta de Telegram incluye una línea de capa 2 solo cuando se dispara", () => {
+  const trig = formatBuyAlert(withTelemetry({ liquidityBase: 2_000_000 }).trade);
+  assert.match(trig, /🔎 Capa 2: verificación pendiente/);
+  assert.match(trig, /5% ≥ 5%/);
+  assert.match(trig, /NO bloquea la entrada/);
+  assert.match(trig, /migrador: sin dato · mismo slot: sin dato/);
+  const quiet = formatBuyAlert(withTelemetry({ liquidityBase: 1_000_000 }).trade);
+  assert.equal(quiet.includes("Capa 2"), false);
+});
+
+test("telemetría de entrada: las 5 claves (supplyInPool, poolSol, liquidityRatio, migratorSigner, sameSlotBuyer) se guardan en trades.json", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kairo-tel-"));
+  const file = path.join(dir, "trades.json");
+  const onchain = {
+    totalSupply: 40_000_000, migratorSigner: "MigRatorSigner1111111111111111111111111111", migratorSignerSource: "solana_rpc",
+    sameSlotBuyer: { detected: true, buyers: ["Sniper1", "Sniper2"], slot: 345678901 }, sameSlotBuyerSource: "solana_rpc",
+  };
+  const { trade } = withTelemetry({ liquidityBase: 2_000_000 }, onchain);
+  const book = loadBook(file);
+  book.trades.push(trade);
+  saveBook(file, book);
+  const t = loadBook(file).trades[0];
+  const tel = t.entryTelemetry;
+  for (const k of ["supplyInPool", "poolSol", "liquidityRatio", "migratorSigner", "sameSlotBuyer"]) assert.ok(k in tel, `falta ${k}`);
+  assert.equal(tel.supplyInPool.tokens, 2_000_000);
+  assert.equal(tel.supplyInPool.pctOfTotal, 5);
+  assert.equal(tel.supplyInPool.source, "solana_rpc_getTokenSupply");
+  assert.equal(tel.poolSol, 350);
+  assert.deepEqual(tel.liquidityRatio, { liqToOrder: 400, liqToFdv: 0.0025 }); // 100.000/250 ; 100.000/40.000.000
+  assert.equal(tel.migratorSigner, "MigRatorSigner1111111111111111111111111111");
+  assert.equal(tel.migratorSignerSource, "solana_rpc");
+  assert.deepEqual(tel.sameSlotBuyer, { detected: true, buyers: ["Sniper1", "Sniper2"], slot: 345678901 });
+  assert.equal(t.layer2Verification.checks.migratorSigner.signer, tel.migratorSigner);
+  assert.equal(t.layer2Verification.checks.sameSlotBuyer.detected, true);
+  assert.deepEqual(t.executionControl, { minLiquidityUsd: 75_000, liquidityUsd: 100_000, passed: true });
+});
+test("telemetría de entrada: sin RPC ni metadatos los datos on-chain quedan en null (nunca inventados) y se explica la fuente", () => {
+  const { trade } = withTelemetry({ liquidityBase: undefined, fdv: undefined, poolSol: null });
+  const tel = trade.entryTelemetry;
+  assert.deepEqual(tel.supplyInPool.tokens, null);
+  assert.equal(tel.supplyInPool.pctOfTotal, null);
+  assert.equal(tel.poolSol, null);
+  assert.equal(tel.liquidityRatio.liqToOrder, 400);
+  assert.equal(tel.liquidityRatio.liqToFdv, null, "sin fdv no hay liqToFdv");
+  assert.equal(tel.migratorSigner, null);
+  assert.equal(tel.migratorSignerSource, "unavailable_no_rpc_configured");
+  assert.deepEqual(tel.sameSlotBuyer, { detected: null, buyers: [], slot: null });
+  assert.equal(tel.sameSlotBuyerSource, "unavailable_no_rpc_configured");
+  // suministro derivado de DexScreener (fdv / precio) cuando no hay RPC
+  const d = buildEntryTelemetry({ liquidityUsd: 100_000, priceUsd: 0.5, fdv: 10_000_000, liquidityBase: 2_000_000 }, { sizeUsd: 250 });
+  assert.equal(d.supplyInPool.totalSupply, 20_000_000);
+  assert.equal(d.supplyInPool.pctOfTotal, 10);
+  assert.equal(d.supplyInPool.source, "dexscreener_fdv_div_price");
+  // dato inconsistente (> 100 %) → null, no se usa
+  assert.equal(buildEntryTelemetry({ liquidityUsd: 1, priceUsd: 1, fdv: 100, liquidityBase: 500 }).supplyInPool.pctOfTotal, null);
+});
+test("telemetría de entrada: metadatos del par (migratorSigner / sameSlotBuyer) tienen prioridad y pairToCandidate lee SOL, fichas y fdv de DexScreener", () => {
+  const c = pairToCandidate(pumpPair());
+  assert.equal(c.poolSol, 350);
+  assert.equal(c.liquidityBase, 2_500_000);
+  assert.equal(c.fdv, 40_000_000);
+  const usdc = pairToCandidate(pumpPair({ quoteToken: { address: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", symbol: "USDC" } }));
+  assert.equal(usdc.poolSol, null, "cotización no SOL ⇒ poolSol null");
+  assert.equal(isSolQuote({ quoteToken: { symbol: "WSOL" } }), true);
+  const tel = buildEntryTelemetry({ ...c, migratorSigner: "FromPair1", sameSlotBuyer: { detected: false, buyers: [], slot: 123 } }, { sizeUsd: 250 });
+  assert.equal(tel.migratorSigner, "FromPair1");
+  assert.equal(tel.migratorSignerSource, "pair_metadata");
+  assert.deepEqual(tel.sameSlotBuyer, { detected: false, buyers: [], slot: 123 });
+  assert.equal(tel.sameSlotBuyerSource, "pair_metadata");
+});
+test("RPC opcional: fetchSolanaEntryOnchain obtiene suministro, firmante del pool y compradores del mismo slot (RPC simulado)", async () => {
+  const MINT = PUMP_OK;
+  const calls = [];
+  const fetchImpl = async (url, opts) => {
+    const { method, params } = JSON.parse(opts.body);
+    calls.push(method);
+    const reply = (result) => ({ ok: true, json: async () => ({ jsonrpc: "2.0", id: 1, result }) });
+    if (method === "getTokenSupply") return reply({ value: { uiAmountString: "1000000000", uiAmount: 1e9 } });
+    if (method === "getSignaturesForAddress") return reply([
+      { signature: "sigNew", slot: 300, err: null },
+      { signature: "sigBuyer", slot: 100, err: null },
+      { signature: "sigFailed", slot: 100, err: { x: 1 } },
+      { signature: "sigCreate", slot: 100, err: null },
+    ]);
+    if (method === "getTransaction" && params[0] === "sigCreate") return reply({ transaction: { message: { accountKeys: [{ pubkey: "MigratorWallet", signer: true }, { pubkey: "x", signer: false }] } } });
+    if (method === "getTransaction" && params[0] === "sigBuyer") return reply({ meta: {
+      preTokenBalances: [{ accountIndex: 3, mint: MINT, owner: "BuyerWallet", uiTokenAmount: { uiAmount: 0 } }],
+      postTokenBalances: [{ accountIndex: 3, mint: MINT, owner: "BuyerWallet", uiTokenAmount: { uiAmount: 1500 } }, { accountIndex: 4, mint: MINT, owner: "PoolAddr", uiTokenAmount: { uiAmount: 9 } }],
+    } });
+    throw new Error(`método inesperado ${method}`);
+  };
+  const r = await fetchSolanaEntryOnchain({ rpcUrl: "https://rpc.invalid/?api-key=SECRET", mint: MINT, poolAddress: "PoolAddr", fetchImpl });
+  assert.equal(r.totalSupply, 1e9);
+  assert.equal(r.migratorSigner, "MigratorWallet");
+  assert.equal(r.migratorSignerSource, "solana_rpc");
+  assert.deepEqual(r.sameSlotBuyer, { detected: true, buyers: ["BuyerWallet"], slot: 100 });
+  assert.ok(!calls.includes("sendTransaction") && !calls.includes("simulateTransaction"), "solo lecturas");
+  const tel = buildEntryTelemetry({ liquidityUsd: 100_000, priceUsd: 0.0001, fdv: 1, liquidityBase: 60_000_000 }, { sizeUsd: 250, onchain: r });
+  assert.equal(tel.supplyInPool.pctOfTotal, 6);
+  assert.equal(buildLayer2Verification(tel).triggered, true);
+});
+test("RPC opcional: si falla el RPC todo queda en null con la razón, sin filtrar la URL, y sin RPC no se llama a fetch", async () => {
+  const boom = async () => { throw new Error("red caída https://rpc.invalid/?api-key=SECRET"); };
+  const r = await fetchSolanaEntryOnchain({ rpcUrl: "https://rpc.invalid/?api-key=SECRET", mint: PUMP_OK, poolAddress: "P", fetchImpl: boom });
+  assert.equal(r.totalSupply, null);
+  assert.equal(r.migratorSigner, null);
+  assert.deepEqual(r.sameSlotBuyer, { detected: null, buyers: [], slot: null });
+  assert.equal(JSON.stringify(r).includes("SECRET"), false);
+  let n = 0;
+  const none = await fetchSolanaEntryOnchain({ rpcUrl: "", mint: PUMP_OK, poolAddress: "P", fetchImpl: async () => { n++; } });
+  assert.equal(n, 0);
+  assert.equal(none.migratorSignerSource, "unavailable_no_rpc_configured");
+});
+test("modo papel y reglas previas intactas: KAIRO_MODE por defecto paper, trailing/stops/flujo comprador sin cambios", () => {
+  assert.equal(resolveMode({}).mode, "paper");
+  assert.equal(RULES.stopLossRatio, 0.92);
+  assert.equal(RULES.crashRatio, 0.75);
+  assert.equal(RULES.noBuyStartHour, 18);
+  assert.equal(RULES.noBuyEndHour, 6);
+  assert.equal(RULES.minBuyRatio, 0.65);
+  assert.equal(RULES.trailingActivatePct, 20);
+  assert.equal(getConfig({}).port, 3098);
+  assert.equal(getConfig({}).solanaRpcUrl, "");
 });

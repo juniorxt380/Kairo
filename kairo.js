@@ -11,6 +11,14 @@
 // Telegram (opcional): TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID se leen SOLO del entorno (o de .env, nunca del código).
 // Carga ligera de .env al arrancar: KAIRO_ENV_FILE o ./.env junto a kairo.js; no pisa variables ya definidas.
 //
+// Filtros de entrada (todos configurables por entorno, ver rulesFromEnv):
+//   · Solo contratos Pump.fun (dirección termina en "pump", sensible a mayúsculas)  KAIRO_ONLY_PUMP_SUFFIX=true
+//   · Aceleración >= 12,0× (incluye el 12,00× topeado) bloqueada: ACCEL_CAPPED_12X
+//   · Piso de liquidez $75.000 (300 × $250) = control de ejecución  KAIRO_MIN_LIQUIDITY_USD / KAIRO_LIQ_MULT
+//   · Suministro en pool >= 5 % = DISPARADOR de verificación de capa 2 (NUNCA bloquea solo)  KAIRO_LAYER2_SUPPLY_TRIGGER_PCT
+//   · Telemetría de entrada en trades.json: supplyInPool, poolSol, liquidityRatio, migratorSigner, sameSlotBuyer
+//     (null si no hay dato; nunca inventado). RPC de Solana opcional: KAIRO_SOLANA_RPC_URL.
+//
 // Modo PAPEL: registra entradas/salidas simuladas en el libro JSON. No firma ni envía órdenes on-chain.
 //   KAIRO_MODE=paper (defecto). KAIRO_MODE=live se rechaza: no hay ejecución real implementada.
 
@@ -70,6 +78,10 @@ export const RULES = Object.freeze({
   minAcceleration: 4,          // aceptado si >= 4
   maxAccelerationExclusive: 12, // rechazado si >= 12 (incluye el 12,00× falso)
   liquidityMultiple: 300,      // 300 × $250 = $75.000
+  minLiquidityUsd: 0,          // 0 = usa liquidityMultiple × tamaño; > 0 fija el piso en USD (KAIRO_MIN_LIQUIDITY_USD)
+  onlyPumpSuffix: true,        // solo contratos Pump.fun: la dirección termina en "pump"
+  pumpSuffix: "pump",
+  layer2SupplyTriggerPct: 5,   // suministro en pool >= 5 % dispara verificación de capa 2 (no bloquea)
   maxRiseSinceAlertPct: 2,     // rechazado si sube >= 2 %
   maxDropSinceAlertPct: 10,    // rechazado si cae >= 10 %
   minPoolAgeMs: 60 * 60 * 1000,
@@ -94,15 +106,27 @@ export const RULES = Object.freeze({
   trailingDropPct: 12,         // stop a 12 % por debajo del máximo
 });
 
-/** Reglas con valores configurables por entorno (KAIRO_MIN_BUY_RATIO, KAIRO_MIN_M5_BUYS, KAIRO_TRAILING_*). */
+/** Reglas con valores configurables por entorno (KAIRO_MIN_BUY_RATIO, KAIRO_MIN_M5_BUYS, KAIRO_TRAILING_*, KAIRO_ONLY_PUMP_SUFFIX, KAIRO_MIN_LIQUIDITY_USD, KAIRO_LIQ_MULT, KAIRO_LAYER2_SUPPLY_TRIGGER_PCT). */
 export function rulesFromEnv(env = process.env, base = RULES) {
   const num = (v, d) => {
     if (v === undefined || String(v).trim() === "") return d;
     const n = Number(v);
     return Number.isFinite(n) ? n : d;
   };
+  const bool = (v, d) => {
+    if (v === undefined || String(v).trim() === "") return d;
+    const t = String(v).trim().toLowerCase();
+    if (["0", "false", "no", "off"].includes(t)) return false;
+    if (["1", "true", "yes", "on"].includes(t)) return true;
+    return d;
+  };
+  const posOr = (v, d) => { const n = num(v, d); return n > 0 ? n : d; };
   return Object.freeze({
     ...base,
+    onlyPumpSuffix: bool(env.KAIRO_ONLY_PUMP_SUFFIX, base.onlyPumpSuffix),
+    liquidityMultiple: posOr(env.KAIRO_LIQ_MULT, base.liquidityMultiple),
+    minLiquidityUsd: Math.max(0, num(env.KAIRO_MIN_LIQUIDITY_USD, base.minLiquidityUsd)),
+    layer2SupplyTriggerPct: posOr(env.KAIRO_LAYER2_SUPPLY_TRIGGER_PCT, base.layer2SupplyTriggerPct),
     minBuyRatio: num(env.KAIRO_MIN_BUY_RATIO, base.minBuyRatio),
     minM5Buys: Math.max(0, Math.floor(num(env.KAIRO_MIN_M5_BUYS, base.minM5Buys))),
     trailingActivatePct: num(env.KAIRO_TRAILING_ACTIVATE_PCT, base.trailingActivatePct),
@@ -160,19 +184,28 @@ export function checkAcceleration(vol5m, vol1h, rules = RULES) {
   if (!isPosNum(vol5m)) return fail("NO_5M_VOLUME", { acceleration: null });
   const acceleration = computeAcceleration(vol5m, vol1h);
   if (acceleration < rules.minAcceleration - EPS) return fail("ACCELERATION_BELOW_4X", { acceleration });
-  // vol5m >= vol1h ⇒ toda la hora ocurrió en 5 min ⇒ 12,00× falso (o más): descartar.
+  // Bloqueo duro >= 12,0×: incluye el 12,00× topeado (vol5m >= vol1h ⇒ toda la hora ocurrió en 5 min).
   if (vol5m >= vol1h || acceleration >= rules.maxAccelerationExclusive - EPS) {
-    return fail("ACCELERATION_TOO_HIGH_OR_FAKE_12X", { acceleration });
+    return fail("ACCEL_CAPPED_12X", { acceleration });
   }
   return ok({ acceleration });
 }
 
 export function checkLiquidity(liquidityUsd, entrySizeUsd = RULES.entrySizeUsd, rules = RULES) {
-  const minLiquidityUsd = rules.liquidityMultiple * entrySizeUsd;
+  // Piso de liquidez = CONTROL DE EJECUCIÓN (no señal de entrada): 300 × $250 = $75.000 por defecto.
+  const minLiquidityUsd = isPosNum(rules.minLiquidityUsd) ? rules.minLiquidityUsd : rules.liquidityMultiple * entrySizeUsd;
   if (!isPosNum(liquidityUsd) || liquidityUsd < minLiquidityUsd) {
     return fail("LIQUIDITY_BELOW_300X", { liquidityUsd, minLiquidityUsd });
   }
   return ok({ liquidityUsd, minLiquidityUsd });
+}
+
+/** Solo contratos Pump.fun: la dirección (sensible a mayúsculas, sin normalizar) termina en "pump". */
+export function checkPumpContract(contract, rules = RULES) {
+  if (rules.onlyPumpSuffix === false) return ok({ skipped: true });
+  const c = String(contract ?? "").trim();
+  if (!c.endsWith(rules.pumpSuffix || "pump")) return fail("NOT_PUMP_CONTRACT");
+  return ok();
 }
 
 export function priceDeltaPct(currentPrice, alertPrice) {
@@ -266,12 +299,16 @@ export function checkBuyFlow(candidate, rules = RULES) {
 export function evaluateEntry(candidate, { nowMs = Date.now(), trades = [], entrySizeUsd = RULES.entrySizeUsd, rules = RULES } = {}) {
   const reasons = [];
   const metrics = {};
+  const pump = checkPumpContract(candidate.contract, rules);
+  if (!pump.ok) reasons.push(pump.reason);
+
   const acc = checkAcceleration(toNum(candidate.vol5m), toNum(candidate.vol1h), rules);
   metrics.acceleration = acc.acceleration ?? null;
   if (!acc.ok) reasons.push(acc.reason);
 
   const liq = checkLiquidity(toNum(candidate.liquidityUsd), entrySizeUsd, rules);
   metrics.liquidityUsd = toNum(candidate.liquidityUsd);
+  metrics.executionControl = { minLiquidityUsd: liq.minLiquidityUsd, liquidityUsd: metrics.liquidityUsd, passed: liq.ok };
   if (!liq.ok) reasons.push(liq.reason);
 
   const px = checkPriceSinceAlert(toNum(candidate.priceUsd), toNum(candidate.alertPrice), rules);
@@ -304,6 +341,195 @@ export function evaluateEntry(candidate, { nowMs = Date.now(), trades = [], entr
   if (!flow.ok) reasons.push(flow.reason);
 
   return { pass: reasons.length === 0, reasons, metrics };
+}
+
+// ───────────────────────────── Telemetría de entrada y verificación de capa 2 ─────────────────────────────
+export const WSOL_MINT = "So11111111111111111111111111111111111111112";
+
+/** true si el token de cotización del par es SOL/WSOL (por dirección o símbolo). */
+export function isSolQuote(pair) {
+  const q = pair?.quoteToken;
+  if (!q) return false;
+  const sym = String(q.symbol ?? "").toUpperCase();
+  return q.address === WSOL_MINT || sym === "SOL" || sym === "WSOL";
+}
+
+const UNAVAILABLE_NO_RPC = "unavailable_no_rpc_configured";
+
+/**
+ * Telemetría al entrar. NUNCA inventa datos: lo que no se puede derivar queda en null.
+ *   supplyInPool   { tokens, pctOfTotal }  tokens = liquidity.base del par; total = RPC getTokenSupply o fdv / precio
+ *   poolSol        liquidity.quote si la cotización es SOL/WSOL
+ *   liquidityRatio { liqToOrder, liqToFdv }
+ *   migratorSigner firmante de la creación del pool (metadatos del candidato o RPC opcional)
+ *   sameSlotBuyer  { detected, buyers, slot }
+ * `onchain` es el resultado opcional de fetchSolanaEntryOnchain (solo con KAIRO_SOLANA_RPC_URL).
+ */
+export function buildEntryTelemetry(candidate, { sizeUsd = RULES.entrySizeUsd, onchain = null } = {}) {
+  const liquidityUsd = toNum(candidate?.liquidityUsd);
+  const fdv = toNum(candidate?.fdv);
+  const price = toNum(candidate?.priceUsd);
+  const poolTokens = toNum(candidate?.liquidityBase);
+
+  let totalSupply = null;
+  let supplySource = null;
+  if (isPosNum(onchain?.totalSupply)) { totalSupply = onchain.totalSupply; supplySource = "solana_rpc_getTokenSupply"; }
+  else if (isPosNum(fdv) && isPosNum(price)) { totalSupply = fdv / price; supplySource = "dexscreener_fdv_div_price"; }
+  const tokens = isPosNum(poolTokens) ? poolTokens : null;
+  let pctOfTotal = tokens !== null && totalSupply !== null ? round((tokens / totalSupply) * 100, 6) : null;
+  if (pctOfTotal !== null && pctOfTotal > 100 + 1e-6) pctOfTotal = null; // dato inconsistente: no se usa
+
+  const poolSolRaw = toNum(candidate?.poolSol);
+  const poolSol = Number.isFinite(poolSolRaw) && poolSolRaw >= 0 ? poolSolRaw : null;
+
+  const liqToOrder = isPosNum(liquidityUsd) && isPosNum(toNum(sizeUsd)) ? round(liquidityUsd / toNum(sizeUsd), 4) : null;
+  const liqToFdv = isPosNum(liquidityUsd) && isPosNum(fdv) ? round(liquidityUsd / fdv, 6) : null;
+
+  let migratorSigner = null;
+  let migratorSignerSource;
+  if (typeof candidate?.migratorSigner === "string" && candidate.migratorSigner) {
+    migratorSigner = candidate.migratorSigner; migratorSignerSource = "pair_metadata";
+  } else if (typeof onchain?.migratorSigner === "string" && onchain.migratorSigner) {
+    migratorSigner = onchain.migratorSigner; migratorSignerSource = "solana_rpc";
+  } else {
+    migratorSignerSource = onchain?.migratorSignerSource || UNAVAILABLE_NO_RPC;
+  }
+
+  let sameSlotBuyer = { detected: null, buyers: [], slot: null };
+  let sameSlotBuyerSource;
+  const cs = candidate?.sameSlotBuyer;
+  const os = onchain?.sameSlotBuyer;
+  const pick = (x) => ({
+    detected: typeof x.detected === "boolean" ? x.detected : null,
+    buyers: Array.isArray(x.buyers) ? x.buyers.map(String) : [],
+    slot: Number.isFinite(Number(x.slot)) && x.slot !== null ? Number(x.slot) : null,
+  });
+  if (cs && typeof cs.detected === "boolean") { sameSlotBuyer = pick(cs); sameSlotBuyerSource = "pair_metadata"; }
+  else if (os && typeof os.detected === "boolean") { sameSlotBuyer = pick(os); sameSlotBuyerSource = "solana_rpc"; }
+  else sameSlotBuyerSource = onchain?.sameSlotBuyerSource || UNAVAILABLE_NO_RPC;
+
+  return {
+    supplyInPool: { tokens, pctOfTotal, totalSupply: totalSupply !== null ? round(totalSupply, 6) : null, source: supplySource },
+    poolSol,
+    liquidityRatio: { liqToOrder, liqToFdv },
+    migratorSigner,
+    migratorSignerSource,
+    sameSlotBuyer,
+    sameSlotBuyerSource,
+  };
+}
+
+/**
+ * Capa 2: el 5 % de suministro en pool es un DISPARADOR de verificación, NO un bloqueo automático.
+ * autoBlocked es siempre false; la entrada sigue su curso y queda marcada como pendiente de revisión.
+ */
+export function buildLayer2Verification(telemetry, rules = RULES) {
+  const thresholdPct = rules.layer2SupplyTriggerPct;
+  const supplyPctObserved = telemetry?.supplyInPool?.pctOfTotal ?? null;
+  const triggered = Number.isFinite(supplyPctObserved) && supplyPctObserved >= thresholdPct - EPS;
+  return {
+    triggered: Boolean(triggered),
+    thresholdPct,
+    supplyPctObserved,
+    autoBlocked: false,
+    status: triggered ? "pending_layer2_check" : "not_required",
+    checks: {
+      migratorSigner: {
+        signer: telemetry?.migratorSigner ?? null,
+        source: telemetry?.migratorSignerSource ?? null,
+        dataAvailable: telemetry?.migratorSigner != null,
+      },
+      sameSlotBuyer: {
+        detected: telemetry?.sameSlotBuyer?.detected ?? null,
+        buyers: telemetry?.sameSlotBuyer?.buyers ?? [],
+        slot: telemetry?.sameSlotBuyer?.slot ?? null,
+        source: telemetry?.sameSlotBuyerSource ?? null,
+        dataAvailable: typeof telemetry?.sameSlotBuyer?.detected === "boolean",
+      },
+    },
+  };
+}
+
+// ── RPC de Solana opcional (KAIRO_SOLANA_RPC_URL). Solo lecturas; en papel no firma ni envía nada.
+/**
+ * Consulta opcional al RPC en el momento de la entrada: suministro total, firmante de la creación del pool
+ * y compradores del mismo slot. Cualquier fallo deja el dato en null con la razón en *Source (sin la URL).
+ * `fetchImpl` inyectable para pruebas.
+ */
+export async function fetchSolanaEntryOnchain({ rpcUrl, mint, poolAddress, fetchImpl = globalThis.fetch, timeoutMs = 4000, maxPages = 5, maxSameSlotTxs = 8 } = {}) {
+  const out = {
+    totalSupply: null,
+    migratorSigner: null,
+    migratorSignerSource: "unavailable_rpc_error",
+    sameSlotBuyer: { detected: null, buyers: [], slot: null },
+    sameSlotBuyerSource: "unavailable_rpc_error",
+  };
+  if (!rpcUrl) return { ...out, migratorSignerSource: UNAVAILABLE_NO_RPC, sameSlotBuyerSource: UNAVAILABLE_NO_RPC };
+  let id = 0;
+  const rpc = async (method, params) => {
+    const res = await fetchImpl(rpcUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) throw new Error(`RPC ${method}: HTTP ${res.status}`);
+    const j = await res.json();
+    if (j.error) throw new Error(`RPC ${method}: ${j.error.message || j.error.code}`);
+    return j.result;
+  };
+  try {
+    const sup = await rpc("getTokenSupply", [mint]);
+    const ui = Number(sup?.value?.uiAmountString ?? sup?.value?.uiAmount);
+    if (isPosNum(ui)) out.totalSupply = ui;
+  } catch { /* suministro queda en null */ }
+  if (!poolAddress) {
+    out.migratorSignerSource = out.sameSlotBuyerSource = "unavailable_no_pool_address";
+    return out;
+  }
+  try {
+    let before;
+    let last = null;
+    let complete = false;
+    for (let page = 0; page < maxPages; page++) {
+      const sigs = await rpc("getSignaturesForAddress", [poolAddress, { limit: 1000, ...(before ? { before } : {}) }]);
+      if (!Array.isArray(sigs) || sigs.length === 0) { complete = last !== null; break; }
+      last = sigs;
+      if (sigs.length < 1000) { complete = true; break; }
+      before = sigs[sigs.length - 1].signature;
+    }
+    if (!last || !complete) {
+      out.migratorSignerSource = out.sameSlotBuyerSource = `unavailable_pool_history_over_${maxPages * 1000}_txs`;
+      return out;
+    }
+    const oldest = last[last.length - 1];
+    const getTx = (signature) => rpc("getTransaction", [signature, { encoding: "jsonParsed", maxSupportedTransactionVersion: 0, commitment: "confirmed" }]);
+    const tx0 = await getTx(oldest.signature);
+    const keys = tx0?.transaction?.message?.accountKeys || [];
+    const signer = keys.find((k) => k?.signer === true)?.pubkey ?? (typeof keys[0] === "string" ? keys[0] : keys[0]?.pubkey);
+    if (typeof signer === "string" && signer) { out.migratorSigner = signer; out.migratorSignerSource = "solana_rpc"; }
+    else out.migratorSignerSource = "unavailable_signer_not_found";
+
+    const slot = Number(oldest.slot);
+    const sameSlot = last.filter((x) => x.slot === oldest.slot && x.signature !== oldest.signature && !x.err).slice(0, maxSameSlotTxs);
+    const buyers = new Set();
+    for (const sg of sameSlot) {
+      const tx = await getTx(sg.signature);
+      const pre = tx?.meta?.preTokenBalances || [];
+      const post = tx?.meta?.postTokenBalances || [];
+      for (const b of post) {
+        if (b.mint !== mint || !b.owner) continue;
+        const before = pre.find((x) => x.accountIndex === b.accountIndex);
+        const delta = Number(b.uiTokenAmount?.uiAmount ?? 0) - Number(before?.uiTokenAmount?.uiAmount ?? 0);
+        if (delta > 0 && b.owner !== poolAddress) buyers.add(b.owner);
+      }
+    }
+    out.sameSlotBuyer = { detected: buyers.size > 0, buyers: [...buyers], slot: Number.isFinite(slot) ? slot : null };
+    out.sameSlotBuyerSource = "solana_rpc";
+  } catch {
+    // migratorSigner / sameSlotBuyer quedan en null con *Source = unavailable_rpc_error
+  }
+  return out;
 }
 
 // ───────────────────────────── Libro de operaciones (JSON en disco) ─────────────────────────────
@@ -341,10 +567,12 @@ export function saveBook(file, book) {
   fs.renameSync(tmp, file);
 }
 
-export function createTrade(candidate, evaluation, { nowMs = Date.now(), sizeUsd = RULES.entrySizeUsd } = {}) {
+export function createTrade(candidate, evaluation, { nowMs = Date.now(), sizeUsd = RULES.entrySizeUsd, rules = RULES, onchain = null } = {}) {
   const poolCreatedAtMs = evaluation.metrics.poolCreatedAtMs;
   if (!isPosNum(poolCreatedAtMs)) throw new Error("No se abre operación sin fecha de pool de DexScreener");
   const entryPrice = toNum(candidate.priceUsd);
+  const entryTelemetry = buildEntryTelemetry(candidate, { sizeUsd, onchain });
+  const layer2Verification = buildLayer2Verification(entryTelemetry, rules);
   return {
     id: `${nowMs}-${normalizeContract(candidate.contract).slice(0, 12)}`,
     mode: "paper", // kairo.js solo opera en papel (ver resolveMode)
@@ -376,6 +604,11 @@ export function createTrade(candidate, evaluation, { nowMs = Date.now(), sizeUsd
     m5Buys: evaluation.metrics.m5Buys ?? null,
     m5Sells: evaluation.metrics.m5Sells ?? null,
     buyRatio: evaluation.metrics.buyRatio ?? null,
+    // control de ejecución: piso de liquidez $75k (300 × $250)
+    executionControl: evaluation.metrics.executionControl ?? { minLiquidityUsd: rules.minLiquidityUsd > 0 ? rules.minLiquidityUsd : rules.liquidityMultiple * sizeUsd, liquidityUsd: toNum(candidate.liquidityUsd), passed: true },
+    // telemetría al entrar + disparador de verificación de capa 2 (no bloquea)
+    entryTelemetry,
+    layer2Verification,
     // rediseño: telemetría por operación
     peakPrice: entryPrice,
     peakPnlPct: 0,
@@ -593,6 +826,9 @@ export function getConfig(env = process.env) {
     // Rotación integrada: KAIRO_LOG_MAX_BYTES (o KAIRO_MAX_LOG_BYTES por compatibilidad), defecto 10 MB; guarda 5 rotados.
     maxLogBytes: int(env.KAIRO_LOG_MAX_BYTES, int(env.KAIRO_MAX_LOG_BYTES, 10 * 1024 * 1024)),
     maxLogFiles: Math.max(0, Math.floor(int(env.KAIRO_LOG_MAX_FILES, 5))),
+    solanaRpcUrl: (env.KAIRO_SOLANA_RPC_URL || "").trim(),   // opcional: suministro total, firmante del migrador, mismo slot
+    rpcTimeoutMs: int(env.KAIRO_RPC_TIMEOUT_MS, 4000),
+    rpcMaxPages: Math.max(1, Math.floor(int(env.KAIRO_RPC_MAX_PAGES, 5))),
     mode: resolveMode(env).mode,
     offline: env.KAIRO_OFFLINE === "1",
     testCrashOnce: env.KAIRO_TEST_CRASH_ONCE === "1",
@@ -656,14 +892,21 @@ export function formatBuyAlert(trade) {
   const flow = Number.isFinite(ratio)
     ? `${Math.round(ratio * 100)} % compras (${trade.m5Buys ?? "?"} compras / ${trade.m5Sells ?? "?"} ventas en 5m)`
     : "sin datos";
-  return [
+  const lines = [
     `🟢 ${modeBadge(trade)} COMPRA ${trade.symbol ?? "?"} (${shortAddress(trade.contract)})`,
     `Entrada: ${fmtPrice(trade.entryPrice)} USD`,
     `Tamaño: ${fmtUsd(trade.sizeUsd)}`,
     `Liquidez: ${fmtUsd(trade.entryLiquidityUsd)} · Aceleración: ${trade.acceleration ?? "?"}×`,
     `Flujo comprador: ${flow}`,
-    `Hora: ${trade.entryTime ?? ""}`.trim(),
-  ].join("\n");
+  ];
+  const l2 = trade.layer2Verification;
+  if (l2?.triggered === true) {
+    const slotChk = l2.checks?.sameSlotBuyer;
+    const same = slotChk?.detected === true ? `sí (${slotChk.buyers.length})` : slotChk?.detected === false ? "no" : "sin dato";
+    lines.push(`🔎 Capa 2: verificación pendiente — suministro en pool ${l2.supplyPctObserved}% ≥ ${l2.thresholdPct}% (NO bloquea la entrada) · migrador: ${l2.checks?.migratorSigner?.signer ? shortAddress(l2.checks.migratorSigner.signer) : "sin dato"} · mismo slot: ${same}`);
+  }
+  lines.push(`Hora: ${trade.entryTime ?? ""}`.trim());
+  return lines.join("\n");
 }
 
 export function formatCloseAlert(trade) {
@@ -877,6 +1120,9 @@ export function pairToCandidate(pair, cfg = { blockedLaunchers: [] }) {
     priceChange1hPct: toNum(pair.priceChange?.h1),
     m5Buys: toNum(pair.txns?.m5?.buys),    // flujo comprador neto (rediseño)
     m5Sells: toNum(pair.txns?.m5?.sells),
+    fdv: toNum(pair.fdv),
+    liquidityBase: toNum(pair.liquidity?.base),   // fichas en el pool (telemetría de entrada)
+    poolSol: isSolQuote(pair) ? toNum(pair.liquidity?.quote) : null, // SOL en el pool (solo si la cotización es SOL/WSOL)
     dexScreenerPoolCreatedAt: pair.pairCreatedAt ?? null, // solo DexScreener
     launcherBlocked: cfg.blockedLaunchers.length > 0 && (cfg.blockedLaunchers.includes(dexId) || labels.some((l) => cfg.blockedLaunchers.includes(l))),
   };
@@ -907,6 +1153,9 @@ function makeMarket(cfg) {
       const data = await getJson(`https://api.dexscreener.com/latest/dex/pairs/${trade.chainId}/${trade.poolAddress}`, cfg.priceTimeoutMs);
       const pair = data?.pairs?.[0] ?? data?.pair;
       return toNum(pair?.priceUsd);
+    },
+    async entryOnchain(cand) {
+      return fetchSolanaEntryOnchain({ rpcUrl: cfg.solanaRpcUrl, mint: cand.contract, poolAddress: cand.poolAddress, timeoutMs: cfg.rpcTimeoutMs, maxPages: cfg.rpcMaxPages });
     },
     async geckoRecentSellers(trade) {
       const net = GECKO_NETWORK[trade.chainId] || trade.chainId;
@@ -1001,6 +1250,7 @@ async function runWorker() {
   if (telegram.configured) log.info("Alertas de Telegram activas (TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID configurados).");
   else log.warn(TELEGRAM_DISABLED_NOTICE);
   log.info(`Reglas: flujo comprador >= ${Math.round(rules.minBuyRatio * 100)} % y >= ${rules.minM5Buys} compras en 5m · trailing desde +${rules.trailingActivatePct} % (suelo +${rules.trailingFloorPct} %, ${rules.trailingDropPct} % bajo el máximo) · stop -8 % · emergencia -25 %.`);
+  log.info(`Filtros: solo contratos "${rules.pumpSuffix}" ${rules.onlyPumpSuffix ? "ACTIVO" : "desactivado"} · aceleración >= ${rules.maxAccelerationExclusive}× bloqueada · piso de liquidez $${rules.minLiquidityUsd > 0 ? rules.minLiquidityUsd : rules.liquidityMultiple * cfg.entrySizeUsd} (control de ejecución) · suministro en pool >= ${rules.layer2SupplyTriggerPct} % dispara capa 2 (sin bloqueo automático) · RPC Solana ${cfg.solanaRpcUrl ? "configurado" : "no configurado (migrador/mismo slot = null)"}.`);
   log.info(`Worker arrancado (reinicio #${restarts}) en modo PAPEL. Escáner cada ${cfg.scanIntervalMs} ms, vigilador cada ${cfg.exitPollMs} ms. Libro: ${cfg.bookFile} (${book.trades.length} operaciones, ${openTrades().length} abiertas).`);
 
   // ── Escáner
@@ -1037,7 +1287,9 @@ async function runWorker() {
     for (const pair of best.values()) {
       if (stopping) break;
       const cand = pairToCandidate(pair, cfg);
-      const acc = checkAcceleration(cand.vol5m, cand.vol1h);
+      const pumpChk = checkPumpContract(cand.contract, rules);
+      if (!pumpChk.ok) { stats.rejected[pumpChk.reason] = (stats.rejected[pumpChk.reason] || 0) + 1; continue; } // ni alerta ni compra
+      const acc = checkAcceleration(cand.vol5m, cand.vol1h, rules);
       const akey = `${cand.chainId}:${cand.poolAddress}`;
       if (acc.ok && !alerts.has(akey) && isPosNum(cand.priceUsd)) {
         alerts.set(akey, { alertPrice: cand.priceUsd, alertTimeMs: Date.now() });
@@ -1065,12 +1317,16 @@ async function runWorker() {
         stats.rejected.MAX_OPEN_REACHED = (stats.rejected.MAX_OPEN_REACHED || 0) + 1;
         continue;
       }
-      const trade = createTrade(cand, ev, { nowMs: Date.now(), sizeUsd: cfg.entrySizeUsd });
+      let onchain = null;
+      if (cfg.solanaRpcUrl && cand.chainId === "solana") {
+        try { onchain = await market.entryOnchain(cand); } catch (e) { log.warn(`RPC de Solana no disponible para ${cand.symbol}: ${redactSecrets(e.message, cfg.solanaRpcUrl)}`); }
+      }
+      const trade = createTrade(cand, ev, { nowMs: Date.now(), sizeUsd: cfg.entrySizeUsd, rules, onchain });
       book.trades.push(trade);
       persist();
       alerts.delete(akey);
       stats.bought++;
-      log.info(`COMPRA ${trade.symbol} (${trade.contract}) a ${trade.entryPrice} · liquidez $${trade.entryLiquidityUsd} · aceleración ${trade.acceleration}× · flujo comprador ${trade.buyRatio ?? "?"} (${trade.m5Buys ?? "?"}/${trade.m5Sells ?? "?"}) · pool creado ${trade.poolCreatedAt}`);
+      log.info(`COMPRA ${trade.symbol} (${trade.contract}) a ${trade.entryPrice} · liquidez $${trade.entryLiquidityUsd} · aceleración ${trade.acceleration}× · flujo comprador ${trade.buyRatio ?? "?"} (${trade.m5Buys ?? "?"}/${trade.m5Sells ?? "?"}) · pool creado ${trade.poolCreatedAt} · suministro en pool ${trade.entryTelemetry.supplyInPool.pctOfTotal ?? "?"} %${trade.layer2Verification.triggered ? " · CAPA 2 pendiente (no bloquea)" : ""}`);
       void telegram.notifyBuy(trade).catch(() => {}); // nunca bloquea ni tumba el escáner
     }
     state.lastScanStats = stats;

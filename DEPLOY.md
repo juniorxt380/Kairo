@@ -71,18 +71,45 @@ Ambos usan el `Dockerfile`. Lo imprescindible es **un volumen persistente montad
 4. `/health` solo es público si generas un dominio. Sin dominio, revísalo con `railway ssh` y
    `curl http://127.0.0.1:$PORT/health`, o genera un dominio y usa `curl https://TU-DOMINIO/health`.
 
-**Fly.io**
+**Fly.io (plataforma elegida para el despliegue en la nube)** — un solo paso, idempotente:
 ```bash
-fly apps create kairo                 # o cambia `app` en fly.toml
-fly volumes create kairo_data --size 1
-fly deploy
+TELEGRAM_BOT_TOKEN='<tu token>' TELEGRAM_CHAT_ID='<tu chat id>' bash deploy/deploy-fly.sh
 ```
-`fly.toml` monta `kairo_data` en `/app/data`, fija `KAIRO_MODE=paper` y reinicio `always`, y no expone servicio
-público. Comprobar salud:
+`deploy/deploy-fly.sh` comprueba `flyctl` y la sesión, crea la app (`FLY_APP`, defecto `kairo-paper-juniorxt380`) y el
+volumen `kairo_data` (1 GB, `mia`) si faltan, guarda `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` como **secretos de Fly**
+(desde el entorno, por stdin; nunca en archivos), despliega **una sola máquina** (`--ha=false`) y verifica `/health`
+(`ok:true`, `mode:paper`). Se puede relanzar: no duplica app, volumen ni máquinas.
+
+`fly.toml`: `[[mounts]] kairo_data → /app/data`, `auto_stop_machines = "off"`, `min_machines_running = 1`,
+`KAIRO_MODE=paper`, `KAIRO_HEALTH_PORT=3098` y chequeo HTTP `GET /health`.
+
+Costes y límites (verificado en docs.fly.io, dic 2026): plan Free = $5 de uso al mes **con tarjeta** (sin tarjeta solo
+$1 que caduca en 7 días y las máquinas se paran a los 5 min). Una `shared-cpu-1x` de 256 MB cuesta ≈ $2,19/mes y el
+volumen de 1 GB $0,15/mes ⇒ ≈ $2,34/mes, dentro de los $5. Si el uso pasa de $5 la organización pasa a Pay As You Go
+y se factura **todo** el mes. Los volúmenes no tienen réplica: usa `fly volumes snapshots` / copia de `trades.json`.
+`/health` queda en `https://<app>.fly.dev/health` (público; muestra estado, conteos y posiciones abiertas en papel, sin
+secretos). Para no exponerlo, borra el bloque `[http_service]` de `fly.toml` y consulta con:
 ```bash
 fly ssh console -C "node -e \"fetch('http://127.0.0.1:3098/health').then(r=>r.text()).then(console.log)\""
 # o: fly proxy 3098:3098   y luego   curl http://127.0.0.1:3098/health
 ```
+RPC opcional de Solana (migrador/mismo slot/suministro exacto): `KAIRO_SOLANA_RPC_URL='<url>' bash deploy/deploy-fly.sh`
+(se guarda como secreto).
+
+## Filtros de entrada y telemetría (todos en `kairo.js`, modo papel)
+
+| Filtro | Comportamiento | Configuración |
+|---|---|---|
+| Solo `pump` | rechaza con `NOT_PUMP_CONTRACT` si la dirección no termina en `pump` (sensible a mayúsculas) | `KAIRO_ONLY_PUMP_SUFFIX` (`true`) |
+| Aceleración | `< 4×` → `ACCELERATION_BELOW_4X`; `>= 12,0×` (incluye el 12,00× topeado) → `ACCEL_CAPPED_12X` | fijo |
+| Liquidez | piso `$75.000` (300 × $250) como **control de ejecución** (`executionControl`) | `KAIRO_MIN_LIQUIDITY_USD` / `KAIRO_LIQ_MULT` |
+| Capa 2 | suministro en pool `>= 5 %` **dispara** verificación (`layer2Verification`, `autoBlocked:false`); NO bloquea; línea extra en la alerta de Telegram | `KAIRO_LAYER2_SUPPLY_TRIGGER_PCT` (`5`) |
+
+Cada operación abierta guarda en `trades.json` → `entryTelemetry`: `supplyInPool {tokens, pctOfTotal}`, `poolSol`,
+`liquidityRatio {liqToOrder, liqToFdv}`, `migratorSigner` y `sameSlotBuyer {detected, buyers, slot}`. Lo que no se
+puede obtener queda en `null` (con `migratorSignerSource` / `sameSlotBuyerSource` explicando por qué): DexScreener da
+fichas en pool, SOL en pool y FDV; el firmante del migrador y los compradores del mismo slot solo salen con
+`KAIRO_SOLANA_RPC_URL` (o metadatos del par). Nunca se inventan.
 
 ---
 
