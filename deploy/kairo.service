@@ -1,0 +1,46 @@
+[Unit]
+Description=KAIRO radar de trading (modo papel)
+Documentation=file:/opt/kairo/DEPLOY.md
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=kairo
+Group=kairo
+WorkingDirectory=/opt/kairo
+
+# Papel por defecto. /etc/kairo/kairo.env se lee después y puede sobrescribir estas variables.
+Environment=NODE_ENV=production
+Environment=KAIRO_MODE=paper
+Environment=KAIRO_DATA_DIR=/var/lib/kairo
+Environment=KAIRO_HEALTH_HOST=0.0.0.0
+Environment=KAIRO_HEALTH_PORT=3098
+Environment=KAIRO_LOG_MAX_BYTES=10485760
+Environment=KAIRO_LOG_MAX_FILES=5
+EnvironmentFile=-/etc/kairo/kairo.env
+
+# Primer plano: systemd es el supervisor del proceso (nada de --daemon, que se desacopla y haría
+# que systemd creyera que el servicio terminó). El supervisor interno de kairo.js relanza el worker.
+ExecStart=/usr/bin/env node /opt/kairo/kairo.js
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+# Endurecimiento
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/kairo
+StateDirectory=kairo
+StateDirectoryMode=0750
+
+# stdout/stderr también van al journal (journalctl -u kairo)
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

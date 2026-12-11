@@ -1,0 +1,17 @@
+{
+  "name": "kairo",
+  "version": "2.0.0",
+  "description": "Radar de trading KAIRO: escáner + vigilador en un proceso independiente con supervisor, log a archivo y libro JSON en disco",
+  "type": "module",
+  "main": "kairo.js",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start": "node kairo.js",
+    "daemon": "node kairo.js --daemon",
+    "status": "node kairo.js --status",
+    "stop": "node kairo.js --stop",
+    "test": "node --test test/*.test.js"
+  },
+  "license": "UNLICENSED",
+  "private": true
+}

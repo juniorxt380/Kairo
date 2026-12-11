@@ -1,0 +1,13 @@
+# Rotación del log de KAIRO con logrotate del sistema (opcional: kairo.js ya rota solo
+# a los 10 MB guardando kairo.log.1..5). copytruncate evita tener que reiniciar el proceso.
+/var/lib/kairo/kairo.log {
+    daily
+    maxsize 10M
+    rotate 7
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    su kairo kairo
+}

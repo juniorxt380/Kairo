@@ -1,0 +1,39 @@
+services:
+  kairo:
+    build: .
+    image: kairo:latest
+    container_name: kairo
+    restart: unless-stopped
+    init: false
+    environment:
+      KAIRO_MODE: paper            # papel por defecto; esta versión no soporta real
+      KAIRO_DATA_DIR: /app/data
+      KAIRO_HEALTH_HOST: "0.0.0.0" # accesible desde fuera del contenedor
+      KAIRO_HEALTH_PORT: "3098"
+      KAIRO_LOG_MAX_BYTES: "10485760"  # rotación integrada del log en disco: 10 MB
+      KAIRO_LOG_MAX_FILES: "5"
+      # Telegram (opcional). Pon los valores en el entorno del host o en un .env junto a este archivo
+      # (Docker Compose lee ese .env para interpolar). Nunca escribas el token aquí.
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+    ports:
+      # Solo en localhost del servidor. Cambia a "3098:3098" si quieres consultarlo desde internet
+      # (mejor detrás de un firewall o túnel SSH).
+      - "127.0.0.1:3098:3098"
+    volumes:
+      - kairo-data:/app/data       # trades.json, heartbeat.json, kairo.log persistentes
+    logging:
+      driver: json-file            # rotación de la salida stdout que recoge Docker
+      options:
+        max-size: "10m"
+        max-file: "5"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3098/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    stop_grace_period: 20s
+
+volumes:
+  kairo-data:

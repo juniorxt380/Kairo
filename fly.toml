@@ -1,0 +1,29 @@
+# Fly.io: crea el volumen antes del primer despliegue:
+#   fly volumes create kairo_data --size 1
+app = "kairo"
+primary_region = "mia"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  KAIRO_MODE = "paper"
+  KAIRO_DATA_DIR = "/app/data"
+  KAIRO_HEALTH_HOST = "0.0.0.0"
+  KAIRO_HEALTH_PORT = "3098"
+
+[mounts]
+  source = "kairo_data"
+  destination = "/app/data"
+
+# Sin [http_service]: KAIRO no necesita ser público. /health se consulta con
+#   fly ssh console -C "node -e \"fetch('http://127.0.0.1:3098/health').then(r=>r.text()).then(console.log)\""
+# o con `fly proxy 3098:3098`.
+
+[[restart]]
+  policy = "always"
+  retries = 10
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
