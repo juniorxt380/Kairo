@@ -1265,10 +1265,13 @@ export function createPoolPriceReader({ rpc, breaker = null, now = Date.now, ws 
     metaCache.set(poolAddress, out);
     return out;
   }
+  /** opts.allowRpc=false: solo se sirve un precio WS real (notificación); si haría falta RPC se lanza budgetDeferred sin llamar al RPC. */
   async function read(poolAddress, opts = {}) {
     const priority = opts.priority ?? "normal";
+    const deferred = () => Object.assign(new Error("lectura RPC diferida por presupuesto (prioridad " + priority + "): SHADOW_UNMEASURED"), { budgetDeferred: true, budgetExceeded: true });
     try {
       if (!poolAddress) throw new Error("operación sin poolAddress");
+      if (opts.allowRpc === false && !metaCache.has(poolAddress)) throw deferred();
       const m = await meta(poolAddress, priority);
       if (ws?.configured) {
         ws.ensure([m.tokenVault, m.solVault]);
@@ -1282,6 +1285,7 @@ export function createPoolPriceReader({ rpc, breaker = null, now = Date.now, ws 
           return { ...px, source: "ws", rpcUsed: ws.label, tsMs: now(), wsSlot: Math.max(wt.slot ?? 0, wsol.slot ?? 0) || null };
         }
       }
+      if (opts.allowRpc === false) throw deferred();
       const r = await call("getMultipleAccounts", [[m.tokenVault, m.solVault], B64_CONFIRMED], priority);
       const [tv, sv] = r.result?.value ?? [];
       if (!tv || !sv) throw new Error("bóvedas del pool no disponibles");
@@ -1545,11 +1549,14 @@ export async function auditPumpSwapPool({ rpc, poolAddress, expectedMint = null,
         bef = oldestSig.signature;
       }
       if (!reachedStart) attemptsLog.push((bc ? "curve" : "mint") + "_history_gt_" + pages * 1000 + "_sigs");
-      else if (!oldestSig && bc) { tokenCreate = { signature: a.poolCreateSig, slot: a.poolCreateSlot }; ctx = tx; a.tokenCreateResolvedVia = "migration_tx"; } // la curva solo aparece en la migración
+      else if (!oldestSig && bc) attemptsLog.push("curve_no_signatures_before_migration"); // la tx de migración NUNCA sustituye al create ⇒ CREATOR_UNRESOLVED
       else if (oldestSig) {
-        const t = oldestSig.signature === a.poolCreateSig ? tx : await call("getTransaction", [oldestSig.signature, TX]);
-        if (isVerifiedCreate(t) || (bc && oldestSig.signature === a.poolCreateSig)) { tokenCreate = oldestSig; ctx = t; a.tokenCreateResolvedVia = (bc ? "curve" : "mint") + "_signatures_paginated"; }
-        else attemptsLog.push("oldest_" + (bc ? "curve" : "mint") + "_tx_not_create");
+        if (bc && oldestSig.signature === a.poolCreateSig) attemptsLog.push("oldest_curve_signature_is_migration"); // tampoco sustituye ⇒ CREATOR_UNRESOLVED
+        else {
+          const t = await call("getTransaction", [oldestSig.signature, TX]);
+          if (isVerifiedCreate(t)) { tokenCreate = oldestSig; ctx = t; a.tokenCreateResolvedVia = (bc ? "curve" : "mint") + "_signatures_paginated"; }
+          else attemptsLog.push("oldest_" + (bc ? "curve" : "mint") + "_tx_not_create");
+        }
       }
     }
     if (tokenCreate && ctx) {
@@ -2001,6 +2008,8 @@ export function ensureDataFiles(files) {
 }
 
 /** Tick del vigilador con los campos de Brian: { tradeId, tsMs, price, poolSol, source: "ws"|"poll"|"fallback", stale }. */
+export const SHADOW_UNMEASURED = "SHADOW_UNMEASURED";
+
 export function buildTick(trade, reading, { tsMs = Date.now(), error = null } = {}) {
   if (reading && isPosNum(toNum(reading.price))) {
     return { tradeId: trade.id, tsMs, price: reading.price, poolSol: reading.poolSol ?? null, source: reading.source ?? "poll", stale: false, shadow: trade.shadow === true, rpcUsed: reading.rpcUsed ?? null };
@@ -2882,18 +2891,24 @@ async function runWorker() {
     await Promise.all(all.map(async (trade) => {
       if (inFlight.has(trade.id)) return;
       // Presupuesto RPC: el seguimiento de sombras (prioridad low) se difiere sin cupo; las posiciones en papel (high) nunca.
-      if (trade.shadow && typeof rpc.canSpend === "function" && !rpc.canSpend("low")) { state.shadowReadsDeferred = (state.shadowReadsDeferred || 0) + 1; return; }
+      // Presupuesto RPC agotado para sombras: NUNCA se salta el ciclo en silencio. La sombra pasa igual por evaluateExit: si el WS entrega
+      // precio real se mide normal; si no, se registra un tick explícito SHADOW_UNMEASURED (stale) y la falta de precio sigue el mismo
+      // camino que un fallo de lectura (RPC_BLIND_EXIT tras > 10 s). La sombra siempre está fuera del P&L principal.
+      const shadowUnmeasured = trade.shadow === true && typeof rpc.canSpend === "function" && !rpc.canSpend("low");
+      if (shadowUnmeasured) state.shadowReadsDeferred = (state.shadowReadsDeferred || 0) + 1;
       inFlight.add(trade.id);
       try {
         const { events } = await evaluateExit(trade, {
           nowMs: Date.now(),
           fetchDirectPoolPrice: async (t) => {
             try {
-              const r = await poolReader.read(t.poolAddress, { priority: t.shadow ? "low" : "high" });
+              const r = await poolReader.read(t.poolAddress, { priority: t.shadow ? "low" : "high", allowRpc: !shadowUnmeasured });
               writeTick(buildTick(t, r, { tsMs: r.tsMs }));
               return r;
             } catch (e) {
-              writeTick(buildTick(t, null, { tsMs: Date.now(), error: rpc.redact(e?.message || e) }));
+              const tk = buildTick(t, null, { tsMs: Date.now(), error: rpc.redact(e?.message || e) });
+              if (e?.budgetExceeded || e?.budgetDeferred) Object.assign(tk, { source: "budget_deferred", mark: SHADOW_UNMEASURED, excludedFromMainPnl: true });
+              writeTick(tk);
               throw e;
             }
           },

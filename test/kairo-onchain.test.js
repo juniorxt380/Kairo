@@ -71,7 +71,7 @@ function makePoolFixture(o = {}) {
     // creación del TOKEN en pump.fun (CreateV2): firmantes = tokenCreators + la llave del mint; compra del dev a la curva = devBuyTokens
     tokenCreators: [DEV], tokenCreateSlot: 900, devBuyTokens: 0, devLaterBuys: [], coinCreator: null, curve: CURVE, curveAta: "CurveAta111", devAta: "DevAta111",
     buys: [{ slot: 1000, signer: "BuyerAAA", tokens: 10e6, sol: 4 }],
-    top: null, skipped: [], down: false, reversed: false, curveHistoryHuge: false, heliusIndex: false, ...o,
+    top: null, skipped: [], down: false, reversed: false, curveHistoryHuge: false, heliusIndex: false, curveNoSigs: false, curveOldestIsMigration: false, ...o,
   };
   if (!f.top) f.top = [{ address: f.tv, ui: f.poolTokensUi }, { address: "Holder1", ui: 20e6 }];
   const calls = [];
@@ -119,6 +119,8 @@ function makePoolFixture(o = {}) {
     switch (method) {
       case "getMultipleAccounts": return { context: { slot: 1 }, value: params[0].map(account) };
       case "getSignaturesForAddress":
+        if (params[0] === f.curve && f.curveNoSigs) return [];
+        if (params[0] === f.curve && f.curveOldestIsMigration) return [{ signature: CREATE_SIG, slot: f.createSlot, blockTime: f.blockTime, err: null }];
         if (params[0] === f.curve && f.curveHistoryHuge) return Array.from({ length: 1000 }, (_, i) => ({ signature: "CurveSwapSig" + (params[1]?.before ?? "") .slice(-6) + i, slot: f.createSlot - 1 - i, err: null }));
         if (params[0] === f.curve) return [{ signature: TOKEN_CREATE_SIG, slot: f.tokenCreateSlot, blockTime: f.blockTime - 100, err: null }];
         if (params[0] === f.devAta) return f.devLaterBuys.map((b, i) => ({ signature: "DevBuySig" + i, slot: b.slot, err: null })).reverse();
@@ -1516,4 +1518,77 @@ test("R2 NIGHT_WINDOW: de noche, un candidato BLOQUEADO por antiRug queda como s
   // UNVERIFIED de noche ⇒ retry (fail-closed), nunca sombra limpia
   const unv = evaluateAntiRug(cleanAudit({ creatorUnresolved: true }));
   assert.equal(decideAfterAudit({ gate, evaluation: unv, antiRug: { realLiqUsd: 168_000 } }).action, "retry");
+});
+
+
+// ═════════════════════ Ajustes de BRIAN sobre fc72ec8 ═════════════════════
+test("Ajuste 1: curva SIN firmas previas a la migración ⇒ CREATOR_UNRESOLVED, UNVERIFIED, curveSweepPct null, no compra", async () => {
+  const fx = makePoolFixture({ curveNoSigs: true });
+  const { antiRug: a, evaluation: ev } = await auditPumpSwapPool({ rpc: fixtureRpc(fx), poolAddress: POOL_A.pool, now: () => NOON });
+  assert.equal(a.creatorUnresolved, true);
+  assert.ok(a.tokenCreateResolveAttempts.includes("curve_no_signatures_before_migration"));
+  assert.notEqual(a.tokenCreateResolvedVia, "migration_tx");
+  assert.notEqual(a.tokenCreateSig, a.poolCreateSig, "la tx de migración no se toma como create");
+  assert.deepEqual(a.tokenCreatorSigners, []);
+  assert.ok(a.flags.includes("CREATOR_UNRESOLVED"));
+  assert.equal(a.layer2Status, "UNVERIFIED");
+  assert.equal(a.curveSweepPct, null);
+  assert.equal(ev.allowBuy, false);
+  const d = decideAfterAudit({ gate: { nightWindow: false }, evaluation: ev, antiRug: { ...a, realLiqUsd: 168_000 } });
+  assert.equal(d.action, "retry", "decisión: no compra");
+});
+
+test("Ajuste 1: la firma más antigua de la curva ES la propia migración ⇒ CREATOR_UNRESOLVED, UNVERIFIED, curveSweepPct null, no compra", async () => {
+  const fx = makePoolFixture({ curveOldestIsMigration: true });
+  const { antiRug: a, evaluation: ev } = await auditPumpSwapPool({ rpc: fixtureRpc(fx), poolAddress: POOL_A.pool, now: () => NOON });
+  assert.equal(a.creatorUnresolved, true);
+  assert.ok(a.tokenCreateResolveAttempts.includes("oldest_curve_signature_is_migration"));
+  assert.deepEqual(a.tokenCreatorSigners, [], "los firmantes de la migración no se toman como creadores");
+  assert.ok(a.flags.includes("CREATOR_UNRESOLVED"));
+  assert.equal(a.layer2Status, "UNVERIFIED");
+  assert.equal(a.curveSweepPct, null);
+  assert.equal(ev.allowBuy, false);
+  assert.equal(decideAfterAudit({ gate: { nightWindow: false }, evaluation: ev, antiRug: { ...a, realLiqUsd: 168_000 } }).action, "retry");
+});
+
+test("Ajuste 2 (worker): con el cupo RPC 'low' agotado, la sombra NUNCA queda con hueco silencioso: tick SHADOW_UNMEASURED cada ciclo y evaluateExit sigue corriendo (RPC_BLIND_EXIT)", { timeout: 90000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kairo-r2b-shadow-"));
+  const fx = makePoolFixture({ ...POOL_B, poolTokensUi: 2e6, poolSolUi: 8000, top: [{ address: POOL_B.tv, ui: 2e6 }, { address: "H", ui: 10e6 }], buys: [{ slot: 1000, signer: "Sniper", tokens: 198e6, sol: 7900 }] });
+  const { server, port } = await startMockServer(fx, { mint: POOL_B.mint, pool: POOL_B.pool, symbol: "BPM" });
+  const hp = await freePort();
+  // presupuesto 2/min, reserva normal 2 ⇒ cupo low = 0: toda lectura de sombra por RPC queda sin cupo
+  const sup = spawn(process.execPath, [KAIRO], { env: workerEnv(dir, port, hp, { KAIRO_RPC_MAX_CALLS_PER_MIN: "200", KAIRO_RPC_RESERVED_NORMAL_PER_MIN: "200" }), stdio: "ignore" });
+  try {
+    const sh = await waitFor(() => readJson(path.join(dir, "shadow-tracker.json"))?.shadows?.[0]);
+    assert.equal(sh.shadow, true);
+    const ticksOf = () => readJsonl(path.join(dir, "ticks.jsonl")).filter((x) => x.tradeId === sh.id);
+    await waitFor(() => ticksOf().filter((x) => x.mark === "SHADOW_UNMEASURED").length >= 3);
+    const t1 = ticksOf();
+    const marked = t1.filter((x) => x.mark === "SHADOW_UNMEASURED");
+    assert.ok(marked.length >= 3);
+    for (const x of marked) { assert.equal(x.shadow, true); assert.equal(x.stale, true); assert.equal(x.source, "budget_deferred"); assert.equal(x.excludedFromMainPnl, true); }
+    // sin huecos: ticks consecutivos de la sombra separados <= ~3 ciclos del vigilador (200 ms)
+    const gaps = t1.slice(1).map((x, i) => x.tsMs - t1[i].tsMs);
+    assert.ok(gaps.every((g) => g <= 2000), "hueco entre ticks de la sombra: " + gaps.join(","));
+    const h = await waitFor(async () => { const x = await health(hp); return x?.rpc?.shadowReadsDeferred > 0 ? x : null; });
+    assert.equal(h.rpc.budgetPerMin, 200); assert.equal(h.rpc.capLowPerMin, 0);
+    // evaluateExit siguió corriendo: sin precio > 10 s ⇒ RPC_BLIND_EXIT y cierre de la sombra (fuera del P&L principal)
+    const closed = await waitFor(() => { const s = readJson(path.join(dir, "shadow-tracker.json"))?.shadows?.find((x) => x.id === sh.id); return s?.status === "closed" ? s : null; }, 50000);
+    assert.equal(closed.exitReason, EXIT_REASONS.blind);
+    assert.equal(closed.shadow, true);
+    assert.equal(readJson(path.join(dir, "trades.json")).trades.length, 0, "la sombra no entra en el libro principal");
+    assert.ok(readJsonl(path.join(dir, "rejects.jsonl")).some((x) => x.type === "SHADOW_CLOSE" && x.tradeId === sh.id));
+  } finally { await stopProc(sup); server.close(); }
+});
+
+test("Ajuste 2: lector con allowRpc=false sirve el precio WS real sin gastar cupo y, sin WS, lanza budgetDeferred sin llamar al RPC ni tocar el breaker", async () => {
+  const fx = makePoolFixture();
+  const inner = fixtureRpc(fx);
+  const breaker = createRpcCircuitBreaker({ now: () => NOON });
+  const reader = createPoolPriceReader({ rpc: inner, breaker, now: () => NOON });
+  await reader.read(POOL_A.pool); // cachea meta
+  const n = fx.calls.length;
+  await assert.rejects(reader.read(POOL_A.pool, { priority: "low", allowRpc: false }), (e) => e.budgetDeferred === true);
+  assert.equal(fx.calls.length, n, "sin llamadas RPC");
+  assert.equal(breaker.snapshot().consecutiveFailures, 0);
 });
