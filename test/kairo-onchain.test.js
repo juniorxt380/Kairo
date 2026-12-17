@@ -14,7 +14,7 @@ import {
   createTrade, evaluateEntry, evaluateExit, EXIT_REASONS, getConfig, rulesFromEnv, isNoBuyWindow,
   PUMPFUN_PROGRAM_ID, DEFAULT_IGNORED_BUYERS, createTickLog, computeTickHealth, createTickStallAlerter, createVaultWsClient,
   checkLiquidity, parseBondingCurveCreator, findBondingCurveInMigration, saveBook, emptyBook,
-  clampWsReverifyMs, WS_REVERIFY_MAX_MS, prefilterGate, decideAfterAudit, buildShadowTrade, NIGHT_WINDOW_REASON,
+  clampWsReverifyMs, WS_REVERIFY_MAX_MS, prefilterGate, decideAfterAudit, buildShadowTrade, NIGHT_WINDOW_REASON, poolMetaOf, SHADOW_UNMEASURED,
 } from "../kairo.js";
 
 const KAIRO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "kairo.js");
@@ -1581,14 +1581,147 @@ test("Ajuste 2 (worker): con el cupo RPC 'low' agotado, la sombra NUNCA queda co
   } finally { await stopProc(sup); server.close(); }
 });
 
-test("Ajuste 2: lector con allowRpc=false sirve el precio WS real sin gastar cupo y, sin WS, lanza budgetDeferred sin llamar al RPC ni tocar el breaker", async () => {
-  const fx = makePoolFixture();
-  const inner = fixtureRpc(fx);
-  const breaker = createRpcCircuitBreaker({ now: () => NOON });
-  const reader = createPoolPriceReader({ rpc: inner, breaker, now: () => NOON });
-  await reader.read(POOL_A.pool); // cachea meta
-  const n = fx.calls.length;
-  await assert.rejects(reader.read(POOL_A.pool, { priority: "low", allowRpc: false }), (e) => e.budgetDeferred === true);
-  assert.equal(fx.calls.length, n, "sin llamadas RPC");
-  assert.equal(breaker.snapshot().consecutiveFailures, 0);
+// ── Ajuste 2 (revisión de BRIAN sobre 2e3aea7): sombras por WS con cupo low agotado
+const wsNotify = (sock, sub, mint, owner, raw) => sock.reply({ jsonrpc: "2.0", method: "accountNotification", params: { subscription: sub, result: { context: { slot: 5000 }, value: { data: [tokenAccData(mint, owner, raw), "base64"] } } } });
+function shadowWsSetup(pool = POOL_A) {
+  FakeWS.instances = [];
+  const fx = makePoolFixture(pool === POOL_A ? {} : pool);
+  let clock = NOON;
+  const ws = createVaultWsClient({ url: "wss://x.helius-rpc.com/?api-key=K", WebSocketImpl: FakeWS, label: "helius_ws@x", now: () => clock });
+  const breaker = createRpcCircuitBreaker({ now: () => clock });
+  const reader = createPoolPriceReader({ rpc: fixtureRpc(fx), breaker, ws, now: () => clock });
+  return { fx, ws, reader, breaker, clock: () => clock, setClock: (c) => { clock = c; }, add: (ms) => { clock += ms; } };
+}
+async function confirmSubs(sock) {
+  await tickWait();
+  sock.reply({ jsonrpc: "2.0", id: sock.sent[0].id, result: 31 });
+  sock.reply({ jsonrpc: "2.0", id: sock.sent[1].id, result: 32 });
+}
+const vaultRpcCalls = (fx) => fx.calls.filter((c) => c.method === "getMultipleAccounts" && c.params[0].length === 2).length;
+
+test("Ajuste 2 (1) sombra NUNCA sondeada: cupo low agotado y 0 sondeos previos ⇒ lee por WS (source ws) en todos los ciclos, también pasados 5 s y 10 s mientras el WS notifica, con 0 llamadas RPC", async () => {
+  const s = shadowWsSetup();
+  // metadata conocida (auditoría al abrir la sombra) sin ningún sondeo de bóvedas
+  const fxMeta = makePoolFixture();
+  const audit = await auditPumpSwapPool({ rpc: fixtureRpc(fxMeta), poolAddress: POOL_A.pool, now: s.clock });
+  s.reader.prime(POOL_A.pool, poolMetaOf({ ...audit.meta, poolAddress: POOL_A.pool })); s.ws.ensure([POOL_A.tv, POOL_A.sv]);
+  await confirmSubs(FakeWS.instances[0]);
+  const sock = FakeWS.instances[0];
+  const n0 = s.fx.calls.length;
+  const sh = { id: "shadow-1", shadow: true, symbol: "ABR", poolAddress: POOL_A.pool, entryPrice: 84 / 190e6, entryTimeMs: s.clock(), status: "open", lastPrice: 84 / 190e6 };
+  const sources = [];
+  for (let i = 0; i < 8; i++) { // 8 ciclos × 2 s = 16 s > 5 s y > 10 s
+    wsNotify(sock, 31, POOL_A.mint, POOL_A.pool, 190e6 * 1e6);
+    wsNotify(sock, 32, WSOL_MINT, POOL_A.pool, 84e9);
+    s.add(2000);
+    const r = await s.reader.read(POOL_A.pool, { priority: "low", allowRpc: false });
+    sources.push(r.source);
+    const tick = buildTick(sh, r, { tsMs: s.clock() });
+    assert.equal(tick.source, "ws"); assert.equal(tick.stale, false);
+    await evaluateExit(sh, { nowMs: s.clock(), fetchDirectPoolPrice: async () => r, blindExitMs: 10000 });
+  }
+  assert.deepEqual(sources, Array(8).fill("ws"));
+  assert.equal(sh.status, "open");
+  assert.equal(sh.blindExitPending ?? false, false, "con WS vivo no hay RPC_BLIND_EXIT");
+  assert.equal(s.fx.calls.length, n0, "0 llamadas RPC");
+  assert.equal(vaultRpcCalls(s.fx), 0);
+  s.ws.close();
+});
+
+test("Ajuste 2 (2) sombra restaurada tras reinicio con metaCache vacía: lee por WS (source ws) usando la metadata guardada en la sombra (poolMeta), con 0 llamadas RPC", async () => {
+  const fxMeta = makePoolFixture();
+  const audit = await auditPumpSwapPool({ rpc: fixtureRpc(fxMeta), poolAddress: POOL_A.pool, now: () => NOON });
+  const shadow = buildShadowTrade(goodCandidate(), evaluateEntry(goodCandidate(), { nowMs: NOON, trades: [] }), { price: audit.meta.price, poolSol: 84, flags: [], reason: "ANTIRUG_BLOCKED", nowMs: NOON });
+  shadow.poolMeta = poolMetaOf({ ...audit.meta, poolAddress: POOL_A.pool });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kairo-r2c-meta-"));
+  const store = createRejectsStore({ rejectsFile: path.join(dir, "rejects.jsonl"), shadowFile: path.join(dir, "shadow-tracker.json"), now: () => NOON });
+  store.addShadow(shadow);
+  // "reinicio": nuevo store desde disco y lector nuevo con caché vacía
+  const restored = createRejectsStore({ rejectsFile: path.join(dir, "rejects.jsonl"), shadowFile: path.join(dir, "shadow-tracker.json"), now: () => NOON }).openShadows()[0];
+  assert.deepEqual([restored.poolMeta.tokenVault, restored.poolMeta.solVault, restored.poolMeta.tokenDecimals, restored.poolMeta.quoteDecimals], [POOL_A.tv, POOL_A.sv, 6, 9]);
+  const s = shadowWsSetup();
+  assert.equal(s.reader.cache.size, 0);
+  for (const x of [restored]) if (x.poolMeta) { s.reader.prime(x.poolAddress, x.poolMeta); s.ws.ensure([POOL_A.tv, POOL_A.sv]); } // igual que al arrancar el worker
+  await confirmSubs(FakeWS.instances[0]);
+  const sock = FakeWS.instances[0];
+  wsNotify(sock, 31, POOL_A.mint, POOL_A.pool, 190e6 * 1e6);
+  wsNotify(sock, 32, WSOL_MINT, POOL_A.pool, 84e9);
+  s.add(2000);
+  const r = await s.reader.read(restored.poolAddress, { priority: "low", allowRpc: false, poolMeta: restored.poolMeta });
+  assert.equal(r.source, "ws");
+  assert.equal(r.price, 84 / 190e6);
+  // y sin hidratar antes: la metadata pasada en la lectura basta
+  const s2 = shadowWsSetup();
+  s2.reader.prime(restored.poolAddress, restored.poolMeta); s2.ws.ensure([POOL_A.tv, POOL_A.sv]);
+  await confirmSubs(FakeWS.instances.at(-1));
+  const sock2 = FakeWS.instances.at(-1);
+  wsNotify(sock2, 31, POOL_A.mint, POOL_A.pool, 190e6 * 1e6);
+  wsNotify(sock2, 32, WSOL_MINT, POOL_A.pool, 80e9);
+  s2.add(1000);
+  s2.reader.cache.clear();
+  const r2 = await s2.reader.read(restored.poolAddress, { priority: "low", allowRpc: false, poolMeta: restored.poolMeta });
+  assert.equal(r2.source, "ws"); assert.equal(r2.poolSol, 80);
+  assert.equal(s.fx.calls.length + s2.fx.calls.length, 0, "0 llamadas RPC");
+  // sin metadata y sin caché ⇒ SHADOW_UNMEASURED (sin RPC)
+  s2.reader.cache.clear();
+  await assert.rejects(s2.reader.read(restored.poolAddress, { priority: "low", allowRpc: false }), (e) => e.budgetDeferred === true);
+  assert.equal(s2.fx.calls.length, 0);
+  s.ws.close(); s2.ws.close();
+});
+
+test("Ajuste 2 (3) si el WS deja de notificar más de N s (5 s): la sombra cae a SHADOW_UNMEASURED (budget_deferred, fuera del P&L principal) y dispara RPC_BLIND_EXIT a los 10 s", async () => {
+  const s = shadowWsSetup();
+  const fxMeta = makePoolFixture();
+  const audit = await auditPumpSwapPool({ rpc: fixtureRpc(fxMeta), poolAddress: POOL_A.pool, now: s.clock });
+  const meta = poolMetaOf({ ...audit.meta, poolAddress: POOL_A.pool });
+  s.reader.prime(POOL_A.pool, meta); s.ws.ensure([POOL_A.tv, POOL_A.sv]);
+  await confirmSubs(FakeWS.instances[0]);
+  const sock = FakeWS.instances[0];
+  const sh = { id: "shadow-3", shadow: true, symbol: "ABR", poolAddress: POOL_A.pool, entryPrice: 84 / 190e6, entryTimeMs: s.clock(), status: "open", lastPrice: 84 / 190e6 };
+  const ticks = [];
+  const step = async (notify) => {
+    if (notify) { wsNotify(sock, 31, POOL_A.mint, POOL_A.pool, 190e6 * 1e6); wsNotify(sock, 32, WSOL_MINT, POOL_A.pool, 84e9); }
+    s.add(2000);
+    const { events } = await evaluateExit(sh, {
+      nowMs: s.clock(), blindExitMs: 10000, blindMaxWaitMs: 30000,
+      fetchDirectPoolPrice: async (t) => {
+        try { const r = await s.reader.read(t.poolAddress, { priority: "low", allowRpc: false, poolMeta: meta }); ticks.push(buildTick(t, r, { tsMs: s.clock() })); return r; }
+        catch (e) { const tk = buildTick(t, null, { tsMs: s.clock(), error: e.message }); if (e?.budgetDeferred) Object.assign(tk, { source: "budget_deferred", mark: SHADOW_UNMEASURED, excludedFromMainPnl: true }); ticks.push(tk); throw e; }
+      },
+    });
+    return events;
+  };
+  for (let i = 0; i < 3; i++) await step(true);
+  assert.deepEqual(ticks.map((t) => t.source), ["ws", "ws", "ws"]);
+  const events = [];
+  for (let i = 0; i < 7; i++) events.push(...(await step(false))); // el WS deja de notificar
+  const un = ticks.filter((t) => t.mark === SHADOW_UNMEASURED);
+  assert.ok(un.length >= 4, "ticks SHADOW_UNMEASURED tras vencer el WS");
+  for (const t of un) { assert.equal(t.source, "budget_deferred"); assert.equal(t.stale, true); assert.equal(t.excludedFromMainPnl, true); assert.equal(t.shadow, true); }
+  assert.equal(ticks[3].source, "ws", "4 s sin notificación: el último valor WS sigue fresco (< 5 s)");
+  assert.equal(ticks[4].mark, SHADOW_UNMEASURED, "6 s sin notificación: WS vencido (> 5 s)");
+  assert.ok(events.some((e) => e.type === "BLIND_EXIT_TRIGGERED"), "RPC_BLIND_EXIT decidido");
+  assert.equal(sh.blindExitPending, true);
+  assert.ok(sh.blindExitLastValidAgeMs > 10000 && sh.blindExitLastValidAgeMs <= 12000, "a los ~10 s: " + sh.blindExitLastValidAgeMs);
+  assert.equal(s.fx.calls.length, 0, "0 llamadas RPC");
+  s.ws.close();
+});
+
+test("Ajuste 2 (4) posiciones principales (allowRpc true, prioridad high) NO cambian: re-verificación periódica por polling <= 5 s aunque el WS siga notificando", async () => {
+  const s = shadowWsSetup();
+  const r1 = await s.reader.read(POOL_A.pool, { priority: "high" });
+  assert.equal(r1.source, "poll");
+  const tPoll = s.clock();
+  await confirmSubs(FakeWS.instances[0]);
+  const sock = FakeWS.instances[0];
+  const seen = [];
+  for (let i = 0; i < 4; i++) {
+    wsNotify(sock, 31, POOL_A.mint, POOL_A.pool, 190e6 * 1e6);
+    wsNotify(sock, 32, WSOL_MINT, POOL_A.pool, 84e9);
+    s.add(2000);
+    seen.push([s.clock() - tPoll, (await s.reader.read(POOL_A.pool, { priority: "high" })).source]);
+  }
+  assert.deepEqual(seen, [[2000, "ws"], [4000, "ws"], [6000, "poll"], [8000, "ws"]], "polling de re-verificación a los 5 s");
+  assert.ok(vaultRpcCalls(s.fx) >= 2);
+  s.ws.close();
 });

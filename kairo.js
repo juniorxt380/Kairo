@@ -1243,6 +1243,13 @@ export function clampWsReverifyMs(ms) {
   return Math.max(500, Math.min(WS_REVERIFY_MAX_MS, Math.floor(n)));
 }
 
+/** Metadata mínima de un pool PumpSwap para leer su precio por WS sin RPC. */
+export function poolMetaOf(m) {
+  if (!isPoolMeta(m)) return null;
+  return { poolAddress: m.poolAddress ?? null, mint: m.mint, tokenVault: m.tokenVault, solVault: m.solVault, tokenDecimals: m.tokenDecimals, quoteDecimals: 9, lpMint: m.lpMint ?? null };
+}
+const isPoolMeta = (m) => Boolean(m && typeof m.tokenVault === "string" && typeof m.solVault === "string" && typeof m.mint === "string" && Number.isInteger(m.tokenDecimals));
+
 /**
  * Lector del precio on-chain del pool (cada 2 s desde el vigilador): getMultipleAccounts(tokenVault, solVault, commitment "confirmed").
  * Alimenta el circuit breaker. DexScreener NUNCA se usa aquí.
@@ -1271,6 +1278,9 @@ export function createPoolPriceReader({ rpc, breaker = null, now = Date.now, ws 
     const deferred = () => Object.assign(new Error("lectura RPC diferida por presupuesto (prioridad " + priority + "): SHADOW_UNMEASURED"), { budgetDeferred: true, budgetExceeded: true });
     try {
       if (!poolAddress) throw new Error("operación sin poolAddress");
+      // Caché fría (p. ej. sombra restaurada tras reinicio) sin RPC permitido: se hidrata con la metadata guardada en la sombra
+      // (poolMeta) y se consulta el WS directamente, sin gastar cupo.
+      if (opts.allowRpc === false && !metaCache.has(poolAddress) && isPoolMeta(opts.poolMeta)) metaCache.set(poolAddress, { ...opts.poolMeta, poolAddress });
       if (opts.allowRpc === false && !metaCache.has(poolAddress)) throw deferred();
       const m = await meta(poolAddress, priority);
       if (ws?.configured) {
@@ -1278,8 +1288,21 @@ export function createPoolPriceReader({ rpc, breaker = null, now = Date.now, ws 
         const wt = ws.get(m.tokenVault), wsol = ws.get(m.solVault);
         const lp = lastPoll.get(poolAddress) ?? 0;
         // Lectura WS: socket conectado + ambas suscripciones confirmadas + AMBOS saldos llegados por accountNotification real
-        // (una semilla del polling nunca sale como "ws"); cada verifyMs (<= 5 s) se re-verifica por polling.
-        if (wt && wsol && wt.viaWs === true && wsol.viaWs === true && now() - lp < verifyMs) {
+        // (una semilla del polling nunca sale como "ws").
+        const viaWs = Boolean(wt && wsol && wt.viaWs === true && wsol.viaWs === true);
+        if (opts.allowRpc === false) {
+          // Sin RPC (sombra con cupo low agotado): la frescura se mide por la última accountNotification REAL de CADA bóveda
+          // (< verifyMs, 5 s), no por el último sondeo RPC (que no se renueva sin cupo).
+          const fresh = viaWs && Number.isFinite(wt.updatedMs) && Number.isFinite(wsol.updatedMs) && now() - wt.updatedMs < verifyMs && now() - wsol.updatedMs < verifyMs;
+          if (fresh) {
+            const px = poolPriceFromVaults({ tokenAmountRaw: wt.amount, solAmountRaw: wsol.amount, tokenDecimals: m.tokenDecimals });
+            breaker?.recordSuccess(now());
+            return { ...px, source: "ws", rpcUsed: ws.label, tsMs: now(), wsSlot: Math.max(wt.slot ?? 0, wsol.slot ?? 0) || null };
+          }
+          throw deferred(); // WS vencido o ausente ⇒ SHADOW_UNMEASURED ⇒ RPC_BLIND_EXIT si dura > 10 s
+        }
+        // Con RPC permitido (posiciones principales): cada verifyMs (<= 5 s) se re-verifica por polling.
+        if (viaWs && now() - lp < verifyMs) {
           const px = poolPriceFromVaults({ tokenAmountRaw: wt.amount, solAmountRaw: wsol.amount, tokenDecimals: m.tokenDecimals });
           breaker?.recordSuccess(now());
           return { ...px, source: "ws", rpcUsed: ws.label, tsMs: now(), wsSlot: Math.max(wt.slot ?? 0, wsol.slot ?? 0) || null };
@@ -1304,7 +1327,15 @@ export function createPoolPriceReader({ rpc, breaker = null, now = Date.now, ws 
   }
   /** Bóvedas a mantener suscritas por WS (las de las posiciones abiertas). */
   const retainPools = (pools) => { if (!ws?.configured) return; const keep = []; for (const p of pools) { const m = metaCache.get(p); if (m) keep.push(m.tokenVault, m.solVault); } ws.retain(keep); };
-  return { read, meta, prime: (poolAddress, m) => metaCache.set(poolAddress, m), cache: metaCache, retainPools, wsVerifyMs: verifyMs };
+  /** Hidrata la caché y suscribe por WS las bóvedas de un pool con metadata conocida, sin llamadas RPC. */
+  const primeAndSubscribe = (poolAddress, m) => {
+    if (!poolAddress || !isPoolMeta(m)) return false;
+    if (!metaCache.has(poolAddress)) metaCache.set(poolAddress, { ...m, poolAddress });
+    const mm = metaCache.get(poolAddress);
+    if (ws?.configured) ws.ensure([mm.tokenVault, mm.solVault]);
+    return true;
+  };
+  return { read, meta, prime: (poolAddress, m) => metaCache.set(poolAddress, m), primeAndSubscribe, cache: metaCache, retainPools, wsVerifyMs: verifyMs };
 }
 
 /**
@@ -2824,6 +2855,7 @@ async function runWorker() {
         if (store.hasShadowForPool(cand.poolAddress) || !audit.meta || !isPosNum(audit.meta.price)) return null;
         const sh = buildShadowTrade(cand, ev, { price: audit.meta.price, poolSol: ar.poolSol, priceUsd: cand.priceUsd, flags, reason, antiRug: ar, nowMs: Date.now(), sizeUsd: cfg.entrySizeUsd, rules });
         poolReader.prime(cand.poolAddress, audit.meta);
+        sh.poolMeta = poolMetaOf({ ...audit.meta, poolAddress: cand.poolAddress }); // persistida en shadow-tracker.json: lectura WS sin RPC tras reinicio
         store.addShadow(sh);
         log.info("COMPRA SOMBRA [" + reason + "] " + sh.symbol + " (" + sh.contract + ") a " + sh.entryPrice + " SOL/ficha · banderas " + sh.flags.join(",") + " (fuera del P&L principal)");
         return sh;
@@ -2902,7 +2934,7 @@ async function runWorker() {
           nowMs: Date.now(),
           fetchDirectPoolPrice: async (t) => {
             try {
-              const r = await poolReader.read(t.poolAddress, { priority: t.shadow ? "low" : "high", allowRpc: !shadowUnmeasured });
+              const r = await poolReader.read(t.poolAddress, { priority: t.shadow ? "low" : "high", allowRpc: !shadowUnmeasured, poolMeta: t.shadow ? t.poolMeta ?? null : null });
               writeTick(buildTick(t, r, { tsMs: r.tsMs }));
               return r;
             } catch (e) {
@@ -2976,6 +3008,8 @@ async function runWorker() {
     };
     timers[name] = setTimeout(tick, 0);
   }
+  // Sombras restauradas tras reinicio: hidratar metadata y suscribir sus bóvedas por WS sin gastar cupo RPC.
+  for (const sh of store.openShadows()) if (sh.poolMeta) poolReader.primeAndSubscribe(sh.poolAddress, sh.poolMeta);
   const timers = {};
   loop("escáner", cfg.scanIntervalMs, scanOnce, () => { state.lastScanAt = Date.now(); state.scanCycles++; });
   loop("vigilador", cfg.exitPollMs, watchOnce, () => { state.lastWatchAt = Date.now(); state.watchCycles++; });
