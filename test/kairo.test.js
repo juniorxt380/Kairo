@@ -28,6 +28,7 @@ const goodCandidate = (over = {}) => ({
   priceUsd: 1,
   alertPrice: 1,
   liquidityUsd: 100_000,
+  priceNative: 0.005, poolSol: 350, // SOL/USD = 1 / 0,005 = 200 → realLiqUsd = 350 × 2 × 200 = $140.000
   vol5m: 500, vol1h: 1200, // 5×
   dexScreenerPoolCreatedAt: NOON - 3 * H,
   priceChange5mPct: 5,
@@ -73,12 +74,19 @@ test("aceleración: ráfaga de 5 min sin volumen de hora (0, null, undefined) se
 });
 
 // ───────── Liquidez
-test("liquidez: < $75.000 se rechaza, $75.000 (300 × $250) se acepta", () => {
-  assert.equal(checkLiquidity(74_999.99).ok, false);
-  assert.equal(checkLiquidity(74_999.99).reason, "LIQUIDITY_BELOW_300X");
-  const r = checkLiquidity(75_000);
+test("liquidez: piso $100.000 sobre realLiqUsd (poolSol × 2 × SOL/USD): $99.999,99 se rechaza, $100.000 se acepta", () => {
+  assert.equal(checkLiquidity(99_999.99).ok, false);
+  assert.equal(checkLiquidity(99_999.99).reason, "LIQUIDITY_BELOW_100K_REAL");
+  const r = checkLiquidity(100_000);
   assert.equal(r.ok, true);
-  assert.equal(r.minLiquidityUsd, 75_000);
+  assert.equal(r.minLiquidityUsd, 100_000);
+  // DexScreener dice $500k pero el pool real solo tiene 200 SOL × 2 × $200 = $80.000 ⇒ se rechaza (DexScreener nunca decide)
+  const ev = evaluateEntry(goodCandidate({ liquidityUsd: 500_000, poolSol: 200 }), { nowMs: NOON });
+  assert.ok(ev.reasons.includes("LIQUIDITY_BELOW_100K_REAL"));
+  assert.equal(ev.metrics.executionControl.realLiqUsd, 80_000);
+  assert.equal(ev.metrics.executionControl.dsLiquidityUsd, 500_000);
+  // realLiqUsd on-chain (auditoría) manda sobre el prefiltro de DexScreener
+  assert.equal(evaluateEntry(goodCandidate({ poolSol: 10, realLiqUsd: 150_000 }), { nowMs: NOON }).pass, true);
   assert.equal(checkLiquidity(undefined).ok, false);
 });
 
@@ -319,7 +327,7 @@ test("libro JSON: guarda todos los campos requeridos y sobrevive recargar desde 
 });
 
 // ───────── Integración: supervisor, reinicio, log, stop
-const waitFor = async (fn, ms = 15000, step = 100) => {
+const waitFor = async (fn, ms = 30000, step = 100) => {
   const t0 = Date.now();
   while (Date.now() - t0 < ms) {
     const v = await fn();
@@ -545,9 +553,9 @@ test("flujo comprador: pairToCandidate lee txns.m5 de DexScreener", () => {
   assert.equal(checkBuyFlow(none).reason, "MISSING_M5_TXNS");
 });
 test("flujo comprador: no relaja ninguna regla existente (aceleración 4x, liquidez 300x, horario)", () => {
-  const ev = evaluateEntry(goodCandidate({ vol5m: 399, liquidityUsd: 70_000 }), { nowMs: bog(20) });
+  const ev = evaluateEntry(goodCandidate({ vol5m: 399, poolSol: 100 }), { nowMs: bog(20) });
   assert.ok(ev.reasons.includes("ACCELERATION_BELOW_4X"));
-  assert.ok(ev.reasons.includes("LIQUIDITY_BELOW_300X"));
+  assert.ok(ev.reasons.includes("LIQUIDITY_BELOW_100K_REAL"));
   assert.ok(ev.reasons.includes("NO_BUY_WINDOW_18_TO_06_BOGOTA"));
   assert.equal(ev.pass, false);
 });
@@ -866,20 +874,23 @@ test("aceleración 12,0×: bloqueo duro ACCEL_CAPPED_12X (12,00× topeado, 12,00
   assert.ok(ev.reasons.includes("ACCEL_CAPPED_12X"));
 });
 
-test("piso de liquidez $75k = control de ejecución: executionControl {minLiquidityUsd, liquidityUsd, passed} en la evaluación y en la operación", () => {
-  const { ev, trade } = withTelemetry({ liquidityUsd: 75_000 });
+test("piso de liquidez $100k sobre realLiqUsd = control de ejecución: executionControl {minLiquidityUsd, basis, realLiqUsd, realLiqSource, dsLiquidityUsd, passed}", () => {
+  const { ev, trade } = withTelemetry({ liquidityUsd: 75_000, poolSol: 250 }); // 250 × 2 × 200 = $100.000 exactos
   assert.equal(ev.pass, true);
-  assert.deepEqual(ev.metrics.executionControl, { minLiquidityUsd: 75_000, liquidityUsd: 75_000, passed: true });
-  assert.deepEqual(trade.executionControl, { minLiquidityUsd: 75_000, liquidityUsd: 75_000, passed: true });
-  const low = evaluateEntry(goodCandidate({ liquidityUsd: 74_999 }), { nowMs: NOON });
+  const ec = { minLiquidityUsd: 100_000, basis: "realLiqUsd", realLiqUsd: 100_000, realLiqSource: "dexscreener_pool_sol", dsLiquidityUsd: 75_000, passed: true };
+  assert.deepEqual(ev.metrics.executionControl, ec);
+  assert.deepEqual(trade.executionControl, ec);
+  const low = evaluateEntry(goodCandidate({ liquidityUsd: 1_000_000, poolSol: 249.99 }), { nowMs: NOON });
   assert.equal(low.pass, false);
-  assert.ok(low.reasons.includes("LIQUIDITY_BELOW_300X"));
-  assert.deepEqual(low.metrics.executionControl, { minLiquidityUsd: 75_000, liquidityUsd: 74_999, passed: false });
+  assert.ok(low.reasons.includes("LIQUIDITY_BELOW_100K_REAL"));
+  assert.deepEqual(low.metrics.executionControl, { minLiquidityUsd: 100_000, basis: "realLiqUsd", realLiqUsd: 99_996, realLiqSource: "dexscreener_pool_sol", dsLiquidityUsd: 1_000_000, passed: false });
+  const none = evaluateEntry(goodCandidate({ poolSol: null }), { nowMs: NOON });
+  assert.ok(none.reasons.includes("LIQUIDITY_BELOW_100K_REAL"), "sin poolSol no hay realLiqUsd ⇒ no pasa (fail-closed)");
 });
-test("piso de liquidez: configurable con KAIRO_LIQ_MULT y KAIRO_MIN_LIQUIDITY_USD (el absoluto manda)", () => {
-  assert.equal(RULES.minLiquidityUsd, 0);
-  assert.equal(checkLiquidity(100_000, 250, rulesFromEnv({ KAIRO_LIQ_MULT: "400" })).ok, true);
-  assert.equal(checkLiquidity(99_999, 250, rulesFromEnv({ KAIRO_LIQ_MULT: "400" })).minLiquidityUsd, 100_000);
+test("piso de liquidez: configurable con KAIRO_MIN_LIQUIDITY_USD (absoluto) y KAIRO_LIQ_MULT solo si el absoluto es 0", () => {
+  assert.equal(RULES.minLiquidityUsd, 100_000);
+  assert.equal(checkLiquidity(100_000, 250, rulesFromEnv({ KAIRO_MIN_LIQUIDITY_USD: "0", KAIRO_LIQ_MULT: "400" })).ok, true);
+  assert.equal(checkLiquidity(99_999, 250, rulesFromEnv({ KAIRO_MIN_LIQUIDITY_USD: "0", KAIRO_LIQ_MULT: "400" })).minLiquidityUsd, 100_000);
   const abs = rulesFromEnv({ KAIRO_MIN_LIQUIDITY_USD: "50000", KAIRO_LIQ_MULT: "400" });
   assert.equal(checkLiquidity(50_000, 250, abs).ok, true);
   assert.equal(checkLiquidity(49_999, 250, abs).minLiquidityUsd, 50_000);
@@ -955,10 +966,10 @@ test("telemetría de entrada: las 5 claves (supplyInPool, poolSol, liquidityRati
   assert.deepEqual(tel.sameSlotBuyer, { detected: true, buyers: ["Sniper1", "Sniper2"], slot: 345678901 });
   assert.equal(t.layer2Verification.checks.migratorSigner.signer, tel.migratorSigner);
   assert.equal(t.layer2Verification.checks.sameSlotBuyer.detected, true);
-  assert.deepEqual(t.executionControl, { minLiquidityUsd: 75_000, liquidityUsd: 100_000, passed: true });
+  assert.deepEqual(t.executionControl, { minLiquidityUsd: 100_000, basis: "realLiqUsd", realLiqUsd: 140_000, realLiqSource: "dexscreener_pool_sol", dsLiquidityUsd: 100_000, passed: true });
 });
 test("telemetría de entrada: sin RPC ni metadatos los datos on-chain quedan en null (nunca inventados) y se explica la fuente", () => {
-  const { trade } = withTelemetry({ liquidityBase: undefined, fdv: undefined, poolSol: null });
+  const { trade } = withTelemetry({ liquidityBase: undefined, fdv: undefined, poolSol: null, realLiqUsd: 140_000 }); // liquidez real on-chain ya auditada
   const tel = trade.entryTelemetry;
   assert.deepEqual(tel.supplyInPool.tokens, null);
   assert.equal(tel.supplyInPool.pctOfTotal, null);

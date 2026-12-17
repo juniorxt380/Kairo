@@ -12,6 +12,8 @@ import {
   parsePumpSwapPool, parseTokenAccount, parseMintAccount, poolPriceFromVaults, createPoolPriceReader, evaluateAntiRug,
   auditPumpSwapPool, createAntiRugAuditor, emptyAntiRug, buildTick, createRejectsStore, summarizeFlagStats, applyPoolEntryPrice,
   createTrade, evaluateEntry, evaluateExit, EXIT_REASONS, getConfig, rulesFromEnv, isNoBuyWindow,
+  PUMPFUN_PROGRAM_ID, DEFAULT_IGNORED_BUYERS, createTickLog, computeTickHealth, createTickStallAlerter, createVaultWsClient,
+  checkLiquidity, parseBondingCurveCreator, findBondingCurveInMigration, saveBook, emptyBook,
 } from "../kairo.js";
 
 const KAIRO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "kairo.js");
@@ -34,9 +36,10 @@ function b58decode(str) {
   return out;
 }
 const pk32 = (addr) => { const b = b58decode(addr); assert.equal(b.length, 32, "dirección de 32 bytes: " + addr); return b; };
-function poolData({ creator, baseMint, quoteMint, lpMint, baseVault, quoteVault }) {
+function poolData({ creator, baseMint, quoteMint, lpMint, baseVault, quoteVault, coinCreator = null }) {
   const b = Buffer.alloc(301);
   b.set(pk32(creator), 11); b.set(pk32(baseMint), 43); b.set(pk32(quoteMint), 75); b.set(pk32(lpMint), 107); b.set(pk32(baseVault), 139); b.set(pk32(quoteVault), 171);
+  if (coinCreator) b.set(pk32(coinCreator), 211);
   return b.toString("base64");
 }
 function tokenAccData(mint, owner, amountRaw) {
@@ -55,12 +58,17 @@ const UNOFFICIAL = "FjUCWLqxNFTXvVBJ5Jp5w8hoMm6XbJyLMUmtFCJcUQnN";
 const POOL_A = { pool: "4FVZJpEkWvx5SRzDLoVDZvpKoYhma8uf5HiJrAyyMNMB", mint: "62aoEoisG24grFsmpmZYsvCmrWyqWeAofJ6qEJG9pump", lp: "24VpGeXiL7FFa83MFwJqFxXHN92HKEZz4tmWKouQK3hg", tv: "BfTe41abHyVLCQa6i5agzBMYECeRcbaMLbAc4wiibmyv", sv: "CNEENB3qDdiSimpehJoidMyBdbHZfVdeYZSJRnputSv5", creator: "7r7bA24uYQZzae22d5jZX2mUd64arDUxd7EHj36hpkTg" };
 const POOL_B = { pool: "y2SHoRTqhfjQJDaoP2VkjtnimmtjcpUwBnHS58DSUAq", mint: "Bpm3ca5qrGyPvKTebJ9zfifcAahBS721cVXuo3jHpump", lp: "HazM1BBqk9F2SN95kjR3DBygHGUdPna2LyL1DRJ8gMNZ", tv: "Giatz3yEebDfvL1qDpGetHTBTiPmVkTmAbpqFytsZPZL", sv: "9JVzvgmgGtTsT8DVphaRJZgbo523kipi9juRFBcgB73p", creator: "CU1KSiS9HPYy1wgmZ6AVL9ihp1MqdxpEcpucmaP94Npt" };
 const CREATE_SIG = "CreateSig1111111111111111111111111111111111111";
+const TOKEN_CREATE_SIG = "TokenCreateSig111111111111111111111111111111111";
+const DEV = "DevWa11et111111111111111111111111111111111111";
+const CURVE = "BondingCurve1111111111111111111111111111111";
 
 /** Pool PumpSwap simulado. Valores por defecto = pool LIMPIO (absorción 5 %, migrador oficial, top1 2 %). */
 function makePoolFixture(o = {}) {
   const f = {
     ...POOL_A, decimals: 6, supplyUi: 1e9, poolTokensUi: 190e6, poolSolUi: 84, initialTokensUi: 200e6, initialSolUi: 80,
     createSlot: 1000, blockTime: 1796000000, migrator: OFFICIAL, extraCreateSigners: [],
+    // creación del TOKEN en pump.fun (CreateV2): firmantes = tokenCreators + la llave del mint; compra del dev a la curva = devBuyTokens
+    tokenCreators: [DEV], tokenCreateSlot: 900, devBuyTokens: 0, devLaterBuys: [], coinCreator: null, curve: CURVE, curveAta: "CurveAta111", devAta: "DevAta111",
     buys: [{ slot: 1000, signer: "BuyerAAA", tokens: 10e6, sol: 4 }],
     top: null, skipped: [], down: false, reversed: false, ...o,
   };
@@ -69,9 +77,22 @@ function makePoolFixture(o = {}) {
   const createKeys = () => [
     { pubkey: f.migrator, signer: true }, ...f.extraCreateSigners.map((s) => ({ pubkey: s, signer: true })),
     { pubkey: f.pool, signer: false }, { pubkey: f.tv, signer: false }, { pubkey: f.sv, signer: false },
+    ...(f.curve ? [{ pubkey: PUMPFUN_PROGRAM_ID, signer: false }, { pubkey: f.curve, signer: false }, { pubkey: f.curveAta, signer: false }] : []),
   ];
   const bal = (keys, account, mint, owner, ui) => ({ accountIndex: keys.findIndex((k) => k.pubkey === account), mint, owner, uiTokenAmount: { uiAmount: ui, uiAmountString: String(ui), decimals: mint === WSOL_MINT ? 9 : 6 } });
-  const createMeta = (keys) => ({ err: null, preTokenBalances: [], postTokenBalances: [bal(keys, f.tv, f.mint, f.pool, f.initialTokensUi), bal(keys, f.sv, WSOL_MINT, f.pool, f.initialSolUi)] });
+  const createMeta = (keys) => ({ err: null, preTokenBalances: f.curve ? [bal(keys, f.curveAta, f.mint, f.curve, f.initialTokensUi)] : [], postTokenBalances: [bal(keys, f.tv, f.mint, f.pool, f.initialTokensUi), bal(keys, f.sv, WSOL_MINT, f.pool, f.initialSolUi)] });
+  // tx create/CreateV2 de pump.fun (con compra opcional del dev a la curva en la misma tx)
+  const tokenCreateTx = () => {
+    const keys = [...f.tokenCreators.map((p) => ({ pubkey: p, signer: true })), { pubkey: f.mint, signer: true }, { pubkey: f.curve, signer: false }, { pubkey: f.curveAta, signer: false }, { pubkey: f.devAta, signer: false }, { pubkey: PUMPFUN_PROGRAM_ID, signer: false }];
+    const post = [bal(keys, f.curveAta, f.mint, f.curve, 1e9 - f.devBuyTokens)];
+    if (f.devBuyTokens > 0) post.push(bal(keys, f.devAta, f.mint, f.tokenCreators[0], f.devBuyTokens));
+    return { slot: f.tokenCreateSlot, blockTime: f.blockTime - 100, transaction: { message: { accountKeys: keys }, signatures: [TOKEN_CREATE_SIG] }, meta: { err: null, logMessages: ["Program log: Instruction: CreateV2", "Program log: Instruction: Buy"], preTokenBalances: [], postTokenBalances: post } };
+  };
+  // compras posteriores del dev a la curva (antes de la migración)
+  const devBuyTx = (b, i) => {
+    const keys = [{ pubkey: f.tokenCreators[0], signer: true }, { pubkey: f.curve, signer: false }, { pubkey: f.curveAta, signer: false }, { pubkey: f.devAta, signer: false }, { pubkey: PUMPFUN_PROGRAM_ID, signer: false }];
+    return { slot: b.slot, transaction: { message: { accountKeys: keys }, signatures: ["DevBuySig" + i] }, meta: { err: null, preTokenBalances: [bal(keys, f.devAta, f.mint, f.tokenCreators[0], b.pre ?? 0)], postTokenBalances: [bal(keys, f.devAta, f.mint, f.tokenCreators[0], (b.pre ?? 0) + b.tokens)] } };
+  };
   const buyTx = (b, i) => {
     const ata = "BuyerAta" + i;
     const keys = [{ pubkey: b.signer, signer: true }, ...(b.cosigner ? [{ pubkey: b.cosigner, signer: true }] : []), { pubkey: f.pool, signer: false }, { pubkey: f.tv, signer: false }, { pubkey: f.sv, signer: false }, { pubkey: ata, signer: false }];
@@ -85,7 +106,7 @@ function makePoolFixture(o = {}) {
     };
   };
   const account = (addr) => {
-    if (addr === f.pool) return { owner: f.notPumpSwap ? "11111111111111111111111111111111" : PUMPSWAP_PROGRAM_ID, lamports: 1, data: [f.reversed ? poolData({ creator: f.creator, baseMint: WSOL_MINT, quoteMint: f.mint, lpMint: f.lp, baseVault: f.sv, quoteVault: f.tv }) : poolData({ creator: f.creator, baseMint: f.mint, quoteMint: WSOL_MINT, lpMint: f.lp, baseVault: f.tv, quoteVault: f.sv }), "base64"] };
+    if (addr === f.pool) return { owner: f.notPumpSwap ? "11111111111111111111111111111111" : PUMPSWAP_PROGRAM_ID, lamports: 1, data: [f.reversed ? poolData({ creator: f.creator, baseMint: WSOL_MINT, quoteMint: f.mint, lpMint: f.lp, baseVault: f.sv, quoteVault: f.tv, coinCreator: f.coinCreator }) : poolData({ creator: f.creator, baseMint: f.mint, quoteMint: WSOL_MINT, lpMint: f.lp, baseVault: f.tv, quoteVault: f.sv, coinCreator: f.coinCreator }), "base64"] };
     if (addr === f.tv) return { owner: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", data: [tokenAccData(f.mint, f.pool, Math.round(f.poolTokensUi * 1e6)), "base64"] };
     if (addr === f.sv) return { owner: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", data: [tokenAccData(WSOL_MINT, f.pool, Math.round(f.poolSolUi * 1e9)), "base64"] };
     if (addr === f.mint) return { owner: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", data: [mintData(Math.round(f.supplyUi * 1e6), f.decimals), "base64"] };
@@ -97,10 +118,16 @@ function makePoolFixture(o = {}) {
     switch (method) {
       case "getMultipleAccounts": return { context: { slot: 1 }, value: params[0].map(account) };
       case "getSignaturesForAddress":
+        if (params[0] === f.curve) return [{ signature: TOKEN_CREATE_SIG, slot: f.tokenCreateSlot, blockTime: f.blockTime - 100, err: null }];
+        if (params[0] === f.devAta) return f.devLaterBuys.map((b, i) => ({ signature: "DevBuySig" + i, slot: b.slot, err: null })).reverse();
         return params[0] === f.lp ? [{ signature: "DepositSig", slot: f.createSlot + 50, blockTime: f.blockTime + 20, err: null }, { signature: CREATE_SIG, slot: f.createSlot, blockTime: f.blockTime, err: null }] : [];
+      case "getTokenAccountsByOwner":
+        return { context: { slot: 1 }, value: params[0] === f.tokenCreators[0] && (f.devBuyTokens > 0 || f.devLaterBuys.length) ? [{ pubkey: f.devAta, account: {} }] : [] };
       case "getTransaction": {
+        if (params[0] === TOKEN_CREATE_SIG) return tokenCreateTx();
+        if (String(params[0]).startsWith("DevBuySig")) return devBuyTx(f.devLaterBuys[Number(String(params[0]).slice(9))], Number(String(params[0]).slice(9)));
         const keys = createKeys();
-        return { slot: f.createSlot, blockTime: f.blockTime, version: 1, transaction: { message: { accountKeys: keys }, signatures: [CREATE_SIG] }, meta: createMeta(keys) };
+        return { slot: f.createSlot, blockTime: f.blockTime, version: 1, transaction: { message: { accountKeys: keys }, signatures: [CREATE_SIG] }, meta: { ...createMeta(keys), logMessages: ["Program log: Instruction: Migrate", "Program log: Instruction: CreatePool"] } };
       }
       case "getBlock": {
         const slot = params[0];
@@ -136,7 +163,7 @@ const fixtureFetch = (fx) => async (url, init) => {
   catch (e) { if (e.http) return new Response("down", { status: e.http }); return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: e.rpcCode ?? -32000, message: e.message } }), { status: 200 }); }
 };
 
-const BRIAN_ANTIRUG_FIELDS = ["poolAddress", "mint", "poolCreateSig", "poolCreateSlot", "poolCreateTimeMs", "migratorSigner", "migratorIsOfficial", "creatorSigners", "curveSweepPct", "sameSlotBuyers", "sameSlotAbsorbPct", "sameSlotSolIn", "buyerCosignedCreate", "poolTokens", "poolSol", "pctSupplyEnPool", "realLiqUsd", "dsLiqUsd", "ratioDsReal", "top1HolderPct", "layer1Status", "layer2Status", "flags", "auditLatencyMs", "rpcUsed"];
+const BRIAN_ANTIRUG_FIELDS = ["poolAddress", "mint", "poolCreateSig", "poolCreateSlot", "poolCreateTimeMs", "migratorSigner", "migratorIsOfficial", "creatorSigners", "tokenCreatorSigners", "curveSweepPct", "sameSlotBuyers", "sameSlotAbsorbPct", "sameSlotSolIn", "buyerCosignedCreate", "poolTokens", "poolSol", "pctSupplyEnPool", "realLiqUsd", "dsLiqUsd", "ratioDsReal", "top1HolderPct", "layer1Status", "layer2Status", "flags", "auditLatencyMs", "rpcUsed", "rpcError"];
 
 // ───────── 2) RPC: Helius + respaldo público, timeout 1,5 s, 1 reintento, rpcUsed redactado
 test("RPC: cadena KAIRO_SOLANA_RPC_URL > HELIUS_RPC_URL > HELIUS_API_KEY y respaldo FALLBACK_RPC_URL (defecto mainnet-beta), timeout 1500 ms", () => {
@@ -280,7 +307,10 @@ test("base58 y layouts: PumpSwap pool, cuenta SPL y mint se decodifican byte a b
   assert.equal(base58Encode(new Uint8Array(32)), "11111111111111111111111111111111");
   assert.equal(base58Encode(pk32(WSOL_MINT)), WSOL_MINT);
   const p = parsePumpSwapPool(poolData({ creator: POOL_A.creator, baseMint: POOL_A.mint, quoteMint: WSOL_MINT, lpMint: POOL_A.lp, baseVault: POOL_A.tv, quoteVault: POOL_A.sv }));
-  assert.deepEqual(p, { creator: POOL_A.creator, baseMint: POOL_A.mint, quoteMint: WSOL_MINT, lpMint: POOL_A.lp, poolBaseTokenAccount: POOL_A.tv, poolQuoteTokenAccount: POOL_A.sv });
+  assert.deepEqual(p, { creator: POOL_A.creator, baseMint: POOL_A.mint, quoteMint: WSOL_MINT, lpMint: POOL_A.lp, poolBaseTokenAccount: POOL_A.tv, poolQuoteTokenAccount: POOL_A.sv, coinCreator: null });
+  assert.equal(parsePumpSwapPool(poolData({ creator: POOL_A.creator, baseMint: POOL_A.mint, quoteMint: WSOL_MINT, lpMint: POOL_A.lp, baseVault: POOL_A.tv, quoteVault: POOL_A.sv, coinCreator: UNOFFICIAL })).coinCreator, UNOFFICIAL, "coin_creator en el offset 211");
+  const curveBuf = Buffer.alloc(150); curveBuf.set(pk32(UNOFFICIAL), 49);
+  assert.equal(parseBondingCurveCreator(curveBuf.toString("base64")), UNOFFICIAL, "BondingCurve.creator en el offset 49");
   const ta = parseTokenAccount(tokenAccData(POOL_A.mint, POOL_A.pool, 123456789n));
   assert.equal(ta.mint, POOL_A.mint); assert.equal(ta.owner, POOL_A.pool); assert.equal(ta.amount, 123456789n);
   const m = parseMintAccount(mintData(1_000_000_000_000_000n, 6));
@@ -329,7 +359,7 @@ test("lector on-chain: un pool que no es de PumpSwap se rechaza (DexScreener nun
 const NOON = Date.UTC(2026, 11, 3, 17, 0);
 const goodCandidate = (over = {}) => ({
   contract: POOL_A.mint, symbol: "ABR", poolAddress: POOL_A.pool, chainId: "solana", dexId: "pumpswap",
-  priceUsd: 0.0001, priceNative: 0.0000005, alertPrice: 0.0001, liquidityUsd: 100_000, vol5m: 500, vol1h: 1200,
+  priceUsd: 0.0001, priceNative: 0.0000001, poolSol: 84, alertPrice: 0.0001, liquidityUsd: 100_000, vol5m: 500, vol1h: 1200, // SOL/USD 1000 → realLiqUsd 84 × 2 × 1000 = $168.000
   dexScreenerPoolCreatedAt: NOON - 3 * H, priceChange5mPct: 5, priceChange1hPct: 20, launcherBlocked: false, m5Buys: 20, m5Sells: 5, ...over,
 });
 function poolTrade(entryPrice = 84 / 190e6) {
@@ -375,7 +405,7 @@ test("stop −8 %: exactamente entrada × 0,92 dispara con stopGapPct 0", async 
   assert.equal(t.stopGapPct, 0);
 });
 
-test("RPC_BLIND_EXIT: sin precio fresco > 10 s cierra al último precio válido del pool; 10 s exactos todavía no", async () => {
+test("RPC_BLIND_EXIT: sin precio fresco > 10 s se DECIDE salir y se cierra al PRIMER precio válido que vuelva (no al último conocido); 10 s exactos todavía no", async () => {
   const t = poolTrade(1);
   await evaluateExit(t, { nowMs: NOON + 2000, fetchDirectPoolPrice: async () => ({ price: 1.05, poolSol: 84, source: "poll" }), blindExitMs: 10000 });
   assert.equal(t.lastValidPriceMs, NOON + 2000);
@@ -384,21 +414,57 @@ test("RPC_BLIND_EXIT: sin precio fresco > 10 s cierra al último precio válido 
   assert.equal(r.events[0].type, "NO_PRICE");
   assert.equal(t.status, "open");
   r = await evaluateExit(t, { nowMs: NOON + 12001, fetchDirectPoolPrice: fail, blindExitMs: 10000 });
+  assert.equal(r.events[0].type, "BLIND_EXIT_TRIGGERED");
+  assert.equal(t.blindExitPending, true);
+  assert.equal(t.status, "open", "todavía no hay precio real: no se inventa una salida");
+  r = await evaluateExit(t, { nowMs: NOON + 14000, fetchDirectPoolPrice: fail, blindExitMs: 10000 });
+  assert.equal(r.events[0].blindExitPending, true);
+  // vuelve el RPC con 0,97: se cierra a ESE precio, marcado como no estimado
+  r = await evaluateExit(t, { nowMs: NOON + 16000, fetchDirectPoolPrice: async () => ({ price: 0.97, poolSol: 80, source: "fallback" }), blindExitMs: 10000 });
   assert.equal(t.status, "closed");
   assert.equal(t.exitReason, "RPC_BLIND_EXIT");
-  assert.equal(t.exitPrice, 1.05);
+  assert.equal(t.exitPrice, 0.97);
+  assert.equal(t.exitPriceEstimated, false);
+  assert.equal(t.exitPriceSource, "first_valid_after_blind");
   assert.equal(t.exitDetails.lastValidPriceAgeMs, 10001);
+  assert.equal(t.exitDetails.blindWaitMs, 3999);
+  assert.equal(t.exitDetails.lastKnownPrice, 1.05);
+  assert.equal(t.exitDetails.priceSource, "fallback");
   assert.equal(r.events[0].reason, "RPC_BLIND_EXIT");
 });
 
-test("RPC_BLIND_EXIT: también cuenta desde la entrada si nunca hubo lectura y no se activa sin blindExitMs (compatibilidad)", async () => {
+test("RPC_BLIND_EXIT: si el precio nunca vuelve, tras blindMaxWaitMs cierra al último conocido marcado exitPriceEstimated:true / estimated_last_known", async () => {
   const t = poolTrade(1);
   delete t.lastValidPriceMs;
   const fail = async () => { throw new Error("x"); };
   await evaluateExit(t, { nowMs: NOON + 5 * H, fetchDirectPoolPrice: fail });
-  assert.equal(t.status, "open");
-  await evaluateExit(t, { nowMs: NOON + 10_001, fetchDirectPoolPrice: fail, blindExitMs: 10000 });
+  assert.equal(t.status, "open", "sin blindExitMs no se activa (compatibilidad)");
+  await evaluateExit(t, { nowMs: NOON + 10_001, fetchDirectPoolPrice: fail, blindExitMs: 10000, blindMaxWaitMs: 30000 });
+  assert.equal(t.blindExitPending, true);
+  await evaluateExit(t, { nowMs: NOON + 40_001, fetchDirectPoolPrice: fail, blindExitMs: 10000, blindMaxWaitMs: 30000 });
+  assert.equal(t.status, "open", "30 s exactos de espera todavía no");
+  const r = await evaluateExit(t, { nowMs: NOON + 40_002, fetchDirectPoolPrice: fail, blindExitMs: 10000, blindMaxWaitMs: 30000 });
+  assert.equal(t.status, "closed");
   assert.equal(t.exitReason, "RPC_BLIND_EXIT");
+  assert.equal(t.exitPrice, 1);
+  assert.equal(t.exitPriceEstimated, true);
+  assert.equal(t.exitPriceSource, "estimated_last_known");
+  assert.equal(t.exitDetails.exitPriceEstimated, true);
+  assert.equal(r.events[0].estimated, true);
+});
+
+test("CRASH −25 %: guarda triggerPrice, stopPrice, exitPrice y stopGapPct igual que el −8 %", async () => {
+  const t = poolTrade(1);
+  await evaluateExit(t, { nowMs: NOON + 2000, fetchDirectPoolPrice: async () => ({ price: 0.6, poolSol: 50, source: "ws" }), blindExitMs: 10000 });
+  assert.equal(t.exitReason, EXIT_REASONS.emergency);
+  assert.equal(t.triggerPrice, 0.6);
+  assert.equal(t.stopPrice, 0.75);
+  assert.equal(t.exitPrice, 0.6);
+  assert.equal(t.stopGapPct, -20);
+  assert.equal(t.exitDetails.triggerPrice, 0.6);
+  assert.equal(t.exitDetails.stopGapPct, -20);
+  assert.equal(t.exitDetails.exitPrice, t.exitPrice);
+  assert.equal(t.exitDetails.priceSource, "ws");
 });
 
 // ───────── 4) antiRug: reglas puras y límites exactos
@@ -512,14 +578,20 @@ test("auditoría on-chain: pool limpio → objeto trade.antiRug con TODOS los ca
   assert.deepEqual(a.sameSlotBuyers, ["BuyerAAA"]);
   assert.equal(a.sameSlotAbsorbPct, 0.05);
   assert.equal(a.sameSlotSolIn, 4);
-  assert.equal(a.curveSweepPct, 0.05);
+  assert.equal(a.curveSweepPct, 0, "el creador del token no compró a la curva");
+  assert.deepEqual(a.tokenCreatorSigners, [DEV], "firmantes del CreateV2 del mint, sin la llave del mint");
+  assert.equal(a.tokenCreateSig, TOKEN_CREATE_SIG);
+  assert.equal(a.tokenCreateIx, "CreateV2");
+  assert.equal(a.bondingCurve, CURVE);
+  assert.equal(a.totalSupply, 1e9);
   assert.equal(a.buyerCosignedCreate, false);
+  assert.equal(a.rpcError, null);
   assert.equal(a.poolTokens, 190e6);
   assert.equal(a.poolSol, 84);
   assert.equal(a.pctSupplyEnPool, 0.19);
   assert.equal(a.top1HolderPct, 0.02, "excluye la bóveda del pool");
   assert.equal(a.dsLiqUsd, 100_000);
-  assert.equal(a.realLiqUsd, Math.round(2 * 84 * (0.0001 / 0.0000005) * 100) / 100);
+  assert.equal(a.realLiqUsd, Math.round(2 * 84 * (0.0001 / 0.0000001) * 100) / 100);
   assert.equal(a.ratioDsReal, Math.round((100_000 / a.realLiqUsd) * 1e4) / 1e4);
   assert.equal(a.layer1Status, "CLEAN");
   assert.equal(a.layer2Status, "CLEAN");
@@ -551,14 +623,27 @@ test("auditoría on-chain: absorción del 99 % en el mismo slot → BLOCKED (SAM
   assert.equal(e.allowBuy, false);
 });
 
-test("auditoría on-chain: comprador que co-firmó la creación → BUYER_COSIGNED_CREATE", async () => {
-  const fx = makePoolFixture({ extraCreateSigners: ["Insider1"], buys: [{ slot: 1000, signer: "Insider1", tokens: 2e6, sol: 1 }] });
+test("auditoría on-chain: comprador que co-firmó el CreateV2 del MINT (tokenCreatorSigners) → BUYER_COSIGNED_CREATE (caso Bpm3: FjUC + 2yEn)", async () => {
+  // CreateV2 firmado por FjUC + 2yEn (+ mint); 2yEn compra en el slot de la migración ⇒ true
+  const fx = makePoolFixture({ tokenCreators: [UNOFFICIAL, "Insider1"], buys: [{ slot: 1000, signer: "Insider1", tokens: 2e6, sol: 1 }] });
   const { antiRug: a } = await auditPumpSwapPool({ rpc: fixtureRpc(fx), poolAddress: POOL_A.pool });
-  assert.deepEqual(a.creatorSigners, [OFFICIAL, "Insider1"]);
+  assert.deepEqual(a.tokenCreatorSigners, [UNOFFICIAL, "Insider1"]);
+  assert.deepEqual(a.creatorSigners, [OFFICIAL], "los firmantes de la creación del POOL son otra cosa");
   assert.equal(a.buyerCosignedCreate, true);
+  assert.deepEqual(a.cosignedBy, ["Insider1"]);
   assert.deepEqual(a.flags, [ANTIRUG_FLAGS.cosign]);
-  const fx2 = makePoolFixture({ extraCreateSigners: ["Insider1"], buys: [{ slot: 1002, signer: "Relay", cosigner: "Insider1", owner: "Wallet9", tokens: 2e6, sol: 1 }] });
+  // co-firma por un relayer: el firmante es token creator aunque las fichas vayan a otra billetera
+  const fx2 = makePoolFixture({ tokenCreators: [DEV, "Insider1"], buys: [{ slot: 1002, signer: "Relay", cosigner: "Insider1", owner: "Wallet9", tokens: 2e6, sol: 1 }] });
   assert.equal((await auditPumpSwapPool({ rpc: fixtureRpc(fx2), poolAddress: POOL_A.pool })).antiRug.buyerCosignedCreate, true);
+  // firmante extra de la creación del POOL que compra, pero NO firmó el create del mint ⇒ false (antes daba true por error)
+  const fx3 = makePoolFixture({ extraCreateSigners: ["PoolSigner"], buys: [{ slot: 1000, signer: "PoolSigner", tokens: 2e6, sol: 1 }] });
+  const a3 = (await auditPumpSwapPool({ rpc: fixtureRpc(fx3), poolAddress: POOL_A.pool })).antiRug;
+  assert.equal(a3.buyerCosignedCreate, false);
+  // coin_creator del pool también cuenta
+  const fx4 = makePoolFixture({ coinCreator: "2yEnbpmRqgKg9NRVij3pxBqUThvZ3GM2kE2sw4HWK5KS", buys: [{ slot: 1001, signer: "2yEnbpmRqgKg9NRVij3pxBqUThvZ3GM2kE2sw4HWK5KS", tokens: 2e6, sol: 1 }] });
+  const a4 = (await auditPumpSwapPool({ rpc: fixtureRpc(fx4), poolAddress: POOL_A.pool })).antiRug;
+  assert.equal(a4.poolCoinCreator, "2yEnbpmRqgKg9NRVij3pxBqUThvZ3GM2kE2sw4HWK5KS");
+  assert.equal(a4.buyerCosignedCreate, true);
 });
 
 test("auditoría on-chain: migrador no oficial + 600 SOL en la ventana → bloquea; con KAIRO_OFFICIAL_MIGRATORS que lo incluye, no", async () => {
@@ -574,12 +659,71 @@ test("auditoría on-chain: migrador no oficial + 600 SOL en la ventana → bloqu
   assert.equal(r2.antiRug.layer2Status, "CLEAN");
 });
 
-test("auditoría on-chain: migrador no oficial + una billetera barre >= 75 % → UNOFFICIAL_MIGRATOR_CURVE_SWEEP", async () => {
-  const fx = makePoolFixture({ migrator: UNOFFICIAL, buys: [{ slot: 1000, signer: "Whale", tokens: 155e6, sol: 100 }] });
+test("auditoría on-chain: curveSweepPct = fichas que tokenCreatorSigners compraron a la bonding curve ÷ suministro total (caso ABR: 793.100.000 / 1e9)", async () => {
+  // el creador compra 793,1 M a la curva en su CreateV2 (como FjUC en 62ao…pump); migrador no oficial ⇒ CURVE_SWEEP; absorción baja e independiente
+  const fx = makePoolFixture({ migrator: UNOFFICIAL, tokenCreators: [UNOFFICIAL], devBuyTokens: 793.1e6, buys: [{ slot: 1000, signer: "Whale", tokens: 10e6, sol: 100 }] });
   const { antiRug: a } = await auditPumpSwapPool({ rpc: fixtureRpc(fx), poolAddress: POOL_A.pool });
-  assert.equal(a.curveSweepPct, 0.775);
-  assert.equal(a.sameSlotAbsorbPct, 0.775);
+  assert.equal(a.curveSweepPct, 0.7931);
+  assert.equal(a.creatorCurveTokens, 793.1e6);
+  assert.equal(a.sameSlotAbsorbPct, 0.05);
+  assert.notEqual(a.curveSweepPct, a.sameSlotAbsorbPct);
   assert.deepEqual(a.flags, [ANTIRUG_FLAGS.migratorSweep]);
+  // compras posteriores del creador a la curva (antes de la migración) también suman; después de la migración no
+  const fx2 = makePoolFixture({ migrator: UNOFFICIAL, devBuyTokens: 100e6, devLaterBuys: [{ slot: 950, tokens: 300e6, pre: 100e6 }, { slot: 2000, tokens: 50e6, pre: 400e6 }] });
+  const a2 = (await auditPumpSwapPool({ rpc: fixtureRpc(fx2), poolAddress: POOL_A.pool })).antiRug;
+  assert.equal(a2.curveSweepPct, 0.4);
+  assert.equal(a2.layer2Status, "CLEAN", "0,40 < 0,75 no bloquea");
+});
+
+test("independencia: UN solo comprador absorbe >= 80 % en el slot de la migración y el creador NO compró a la curva ⇒ curveSweepPct ≈ 0 y sameSlotAbsorbPct >= 0,80", async () => {
+  const fx = makePoolFixture({ migrator: UNOFFICIAL, tokenCreators: [DEV], devBuyTokens: 0, buys: [{ slot: 1000, signer: "Sniper", tokens: 170e6, sol: 300 }] });
+  const { antiRug: a } = await auditPumpSwapPool({ rpc: fixtureRpc(fx), poolAddress: POOL_A.pool });
+  assert.deepEqual(a.sameSlotBuyers, ["Sniper"]);
+  assert.ok(a.sameSlotAbsorbPct >= 0.8, "absorción " + a.sameSlotAbsorbPct);
+  assert.equal(a.sameSlotAbsorbPct, 0.85);
+  assert.ok(a.curveSweepPct < 0.01, "curveSweepPct " + a.curveSweepPct);
+  assert.equal(a.curveSweepPct, 0);
+  assert.ok(a.flags.includes(ANTIRUG_FLAGS.absorb));
+  assert.ok(!a.flags.includes(ANTIRUG_FLAGS.migratorSweep), "la bandera de barrido ya no es redundante con la de absorción");
+  assert.equal(a.buyerCosignedCreate, false);
+});
+
+test("sameSlotBuyers: filtra 27HFmP7cc… (micro-compra de sistema en todos los pools), cuentas configuradas y polvo; la absorción no cambia", async () => {
+  assert.ok(DEFAULT_IGNORED_BUYERS.includes("27HFmP7ccLadGswvQfvea4o3juLw75cPF4V6jWpHM3MX"));
+  const fx = makePoolFixture({ buys: [{ slot: 1000, signer: "27HFmP7ccLadGswvQfvea4o3juLw75cPF4V6jWpHM3MX", tokens: 0.010638, sol: 0.00006 }, { slot: 1000, signer: "Dust", tokens: 0.2, sol: 0.000001 }, { slot: 1001, signer: "Real", tokens: 5e6, sol: 2 }] });
+  const { antiRug: a } = await auditPumpSwapPool({ rpc: fixtureRpc(fx), poolAddress: POOL_A.pool });
+  assert.deepEqual(a.sameSlotBuyers, ["Real"]);
+  assert.deepEqual(a.sameSlotIgnoredBuyers.sort(), ["27HFmP7ccLadGswvQfvea4o3juLw75cPF4V6jWpHM3MX", "Dust"].sort());
+  const b = (await auditPumpSwapPool({ rpc: fixtureRpc(fx), poolAddress: POOL_A.pool, ignoredBuyers: [...DEFAULT_IGNORED_BUYERS, "Real"] })).antiRug;
+  assert.deepEqual(b.sameSlotBuyers, []);
+  assert.deepEqual(getConfig({ KAIRO_IGNORED_BUYERS: "FeeAcc1, FeeAcc2" }).ignoredBuyers, [...DEFAULT_IGNORED_BUYERS, "FeeAcc1", "FeeAcc2"]);
+});
+
+test("auditoría: los fallos del RPC durante la auditoría antiRug alimentan el circuit breaker (3 auditorías fallidas ⇒ OPEN/noBuy); el slot saltado no cuenta", async () => {
+  let t = 1_000_000;
+  const now = () => t;
+  const breaker = createRpcCircuitBreaker({ now });
+  const down = makePoolFixture({ down: true });
+  for (let i = 0; i < 3; i++) { await auditPumpSwapPool({ rpc: fixtureRpc(down), poolAddress: POOL_A.pool, breaker, now }); t += 100; }
+  assert.equal(breaker.evaluate(t).state, "OPEN");
+  assert.equal(breaker.snapshot(t).noBuy, true);
+  const b2 = createRpcCircuitBreaker({ now });
+  const okFx = makePoolFixture({ skipped: [1001, 1002] });
+  const r = await auditPumpSwapPool({ rpc: fixtureRpc(okFx), poolAddress: POOL_A.pool, breaker: b2, now });
+  assert.equal(r.antiRug.layer2Status, "CLEAN");
+  assert.equal(b2.snapshot(t).consecutiveFailures, 0, "-32007 (slot saltado) no es fallo del RPC");
+  const aud = createAntiRugAuditor({ rpc: fixtureRpc(makePoolFixture({ down: true })), breaker: b2, now });
+  for (let i = 0; i < 3; i++) await aud.audit(goodCandidate());
+  assert.equal(b2.evaluate(t).state, "OPEN", "el auditor del worker pasa el breaker a la auditoría");
+});
+
+test("bonding curve: se detecta en la tx de migración (cuenta del mint que queda en 0, dueño ≠ pool) solo si participa pump.fun", () => {
+  const keys = [{ pubkey: "Mig", signer: true }, { pubkey: PUMPFUN_PROGRAM_ID, signer: false }, { pubkey: "CurveAta", signer: false }, { pubkey: "PoolVault", signer: false }];
+  const bal = (i, owner, amount) => ({ accountIndex: i, mint: "M", owner, uiTokenAmount: { amount: String(amount), decimals: 6 } });
+  const tx = { transaction: { message: { accountKeys: keys } }, meta: { preTokenBalances: [bal(2, "Curve", 206_900_000_000_000)], postTokenBalances: [bal(2, "Curve", 0), bal(3, "Pool", 206_900_000_000_000)] } };
+  assert.deepEqual(findBondingCurveInMigration(tx, { mint: "M", poolAddress: "Pool" }), { curve: "Curve", curveTokenAccount: "CurveAta", tokensAtMigration: 206_900_000 });
+  const noPump = { ...tx, transaction: { message: { accountKeys: keys.filter((k) => k.pubkey !== PUMPFUN_PROGRAM_ID) } } };
+  assert.equal(findBondingCurveInMigration(noPump, { mint: "M", poolAddress: "Pool" }), null);
 });
 
 test("auditoría on-chain: top1 holder 51 % (sin la bóveda) → TOP1_HOLDER", async () => {
@@ -781,7 +925,7 @@ function startMockServer(fx, { mint, pool, symbol }) {
     if (req.url.startsWith("/ds/tokens/v1/solana/")) {
       return send(200, [{
         chainId: "solana", dexId: "pumpswap", pairAddress: pool, baseToken: { address: mint, symbol }, quoteToken: { address: WSOL_MINT, symbol: "SOL" },
-        priceUsd: "0.0001", priceNative: "0.0000005", liquidity: { usd: 100000, base: 190000000, quote: 84 }, volume: { m5: 500, h1: 1200 },
+        priceUsd: "0.0001", priceNative: "0.0000001", liquidity: { usd: 100000, base: 190000000, quote: 84 }, volume: { m5: 500, h1: 1200 },
         priceChange: { m5: 5, h1: 20 }, txns: { m5: { buys: 20, sells: 5 } }, fdv: 100000, pairCreatedAt: Date.now() - 3 * H,
       }]);
     }
@@ -815,7 +959,7 @@ test("integración: pool limpio → compra en papel con trade.antiRug completo, 
   const fx = makePoolFixture();
   const { server, state, port } = await startMockServer(fx, { mint: POOL_A.mint, pool: POOL_A.pool, symbol: "ABR" });
   const hp = await freePort();
-  const sup = spawn(process.execPath, [KAIRO], { env: workerEnv(dir, port, hp, { KAIRO_BLIND_EXIT_MS: "1500" }), stdio: "ignore" });
+  const sup = spawn(process.execPath, [KAIRO], { env: workerEnv(dir, port, hp, { KAIRO_BLIND_EXIT_MS: "1500", KAIRO_BLIND_MAX_WAIT_MS: "1500" }), stdio: "ignore" });
   try {
     const book = await waitFor(() => { const b = readJson(path.join(dir, "trades.json")); return b?.trades?.length ? b : null; });
     const t = book.trades[0];
@@ -841,6 +985,11 @@ test("integración: pool limpio → compra en papel con trade.antiRug completo, 
     const closed = await waitFor(() => { const b = readJson(path.join(dir, "trades.json")); return b?.trades?.[0]?.status === "closed" ? b.trades[0] : null; });
     assert.equal(closed.exitReason, "RPC_BLIND_EXIT");
     assert.ok(closed.exitDetails.lastValidPriceAgeMs > 1500);
+    assert.equal(closed.exitPriceEstimated, true, "el RPC nunca volvió: precio de salida marcado como estimado");
+    assert.equal(closed.exitPriceSource, "estimated_last_known");
+    assert.equal(t.executionControl.basis, "realLiqUsd");
+    assert.equal(t.executionControl.realLiqSource, "onchain_pool");
+    assert.ok(t.executionControl.realLiqUsd >= 100_000);
     assert.ok(readJsonl(path.join(dir, "ticks.jsonl")).some((x) => x.stale === true && x.tradeId === t.id));
   } finally { await stopProc(sup); server.close(); }
 });
@@ -921,4 +1070,203 @@ test("integración (offline): /health expone RPC redactado, circuit breaker, con
     assert.match(log, /helius@mainnet\.helius-rpc\.com/);
     assert.ok(!fs.readFileSync(path.join(dir, "heartbeat.json"), "utf8").includes(KEY));
   } finally { await stopProc(sup); }
+});
+
+
+// ───────── Corrección 2 (Brian): ticks.jsonl real, /health (lastTickAt, openPositions, tickStall) y WebSocket
+test("ticks.jsonl (archivo real): 5 lecturas cada 2 s de una posición SOMBRA ⇒ 5 líneas completas con shadow:true; sobreviven a un reinicio y lastTickAt/contador se restauran", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kairo-ticks-"));
+  const ticksFile = path.join(dir, "ticks.jsonl");
+  const fx = makePoolFixture();
+  let clock = NOON;
+  const reader = createPoolPriceReader({ rpc: fixtureRpc(fx), now: () => clock });
+  const tickLog = createTickLog({ ticksFile, now: () => clock });
+  assert.equal(tickLog.state().lastTickAt, null, "sin archivo todavía no hay lastTickAt");
+  const sh = poolTrade(); sh.id = "shadow-t1"; sh.shadow = true;
+  const sols = [84, 84.5, 85, 84.2, 83.9];
+  for (let i = 0; i < 5; i++) {
+    clock = NOON + (i + 1) * 2000; // una lectura cada 2 s (reloj controlado)
+    fx.f.poolSolUi = sols[i];
+    await evaluateExit(sh, { nowMs: clock, blindExitMs: 10000, fetchDirectPoolPrice: async (t) => { const r = await reader.read(t.poolAddress); tickLog.write(buildTick(t, r, { tsMs: r.tsMs })); return r; } });
+  }
+  const raw = fs.readFileSync(ticksFile, "utf8");
+  const lines = raw.trim().split("\n");
+  assert.equal(lines.length, 5, "exactamente 5 líneas");
+  const ticks = lines.map((l) => JSON.parse(l));
+  ticks.forEach((k, i) => {
+    for (const f of ["tradeId", "tsMs", "price", "poolSol", "source", "stale", "rpcUsed"]) assert.ok(f in k, "línea " + i + " sin " + f);
+    assert.equal(k.tradeId, "shadow-t1");
+    assert.equal(k.shadow, true);
+    assert.equal(k.stale, false);
+    assert.ok(["poll", "ws", "fallback"].includes(k.source) && k.source === "poll", "nunca DexScreener");
+    assert.equal(k.rpcUsed, "mock_rpc@local");
+    assert.equal(k.tsMs, NOON + (i + 1) * 2000);
+    assert.equal(k.poolSol, sols[i]);
+    assert.ok(Math.abs(k.price - sols[i] / 190e6) < 1e-18);
+    if (i) { const d = k.tsMs - ticks[i - 1].tsMs; assert.ok(d >= 1000 && d <= 3000, "intervalo 2 s ± 1 s"); }
+  });
+  assert.equal(sh.lastPrice, ticks[4].price, "el último tick es coherente con el precio de la posición");
+  assert.equal(tickLog.state().ticksWritten, 5);
+  // reinicio: nueva instancia sobre el mismo directorio de datos
+  const again = createTickLog({ ticksFile });
+  const st = again.state();
+  assert.equal(fs.readFileSync(ticksFile, "utf8"), raw, "las 5 líneas sobreviven intactas");
+  assert.equal(st.lastTickAtMs, NOON + 10_000);
+  assert.ok(typeof st.lastTickAt === "string" && st.lastTickAt.endsWith("-05:00"));
+  assert.equal(st.ticksInFile, 5);
+  assert.equal(st.ticksWritten, 0);
+  assert.equal(st.restoredFromFile, true);
+  // /health tras el reinicio con la sombra abierta: atasco solo con > 6 s sin tick
+  const ok = computeTickHealth({ paper: [], shadow: [sh], tickLog: again, nowMs: NOON + 16_000, stallMs: 6000 });
+  assert.deepEqual(ok.openPositions, { paper: 0, shadow: 1, total: 1 });
+  assert.equal(ok.tickStall, false, "6 s exactos todavía no");
+  const bad = computeTickHealth({ paper: [], shadow: [sh], tickLog: again, nowMs: NOON + 16_001, stallMs: 6000 });
+  assert.equal(bad.tickStall, true);
+  assert.deepEqual(bad.tickStalledTradeIds, ["shadow-t1"]);
+  assert.equal(bad.lastTickAtMs, NOON + 10_000);
+  assert.equal(computeTickHealth({ paper: [], shadow: [], tickLog: again, nowMs: NOON + 99_000 }).tickStall, false, "sin posiciones no hay atasco");
+});
+
+test("tickStall: posición abierta sin ningún tick > 6 s desde su apertura ⇒ true; alerta (log + Telegram simulado) con cooldown y aviso de recuperación", () => {
+  const p = { id: "p1", entryTimeMs: 1000 };
+  assert.equal(computeTickHealth({ paper: [p], lastTickAtMs: null, nowMs: 7000, stallMs: 6000 }).tickStall, false);
+  const h = computeTickHealth({ paper: [p], lastTickAtMs: null, nowMs: 7001, stallMs: 6000 });
+  assert.equal(h.tickStall, true);
+  assert.equal(h.lastTickAt, null);
+  let t = 0;
+  const logs = [], sent = [];
+  const al = createTickStallAlerter({ log: { warn: (m) => logs.push(["warn", m]), info: (m) => logs.push(["info", m]) }, notify: async (x) => { sent.push(x); return { ok: true }; }, now: () => t, cooldownMs: 60_000 });
+  al.check(h); al.check(h);
+  assert.equal(sent.length, 1, "no spamea");
+  assert.ok(sent[0].includes("TICK_STALL") && logs[0][0] === "warn" && logs[0][1].includes("TICK_STALL"));
+  t = 60_000; al.check(h);
+  assert.equal(sent.length, 2, "repite tras el cooldown");
+  al.check({ ...h, tickStall: false });
+  assert.ok(logs.at(-1)[1].includes("resuelto"));
+  const silent = createTickStallAlerter({ log: null, notify: () => { throw new Error("sin token"); } });
+  assert.doesNotThrow(() => silent.check(h), "tolerante a Telegram sin configurar");
+});
+
+test("integración: /health expone lastTickAt (recuperado de ticks.jsonl), openPositions {paper, shadow, total}, tickStall:true con log TICK_STALL y aviso por Telegram (simulado), y followupsDroppedOverCap", { timeout: 60000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kairo-int-e-"));
+  const paper = poolTrade(); paper.entryTimeMs = Date.now() - 60_000;
+  const book = emptyBook(); book.trades.push(paper);
+  saveBook(path.join(dir, "trades.json"), book);
+  const store = createRejectsStore({ rejectsFile: path.join(dir, "rejects.jsonl"), shadowFile: path.join(dir, "shadow-tracker.json") });
+  const sh = poolTrade(); sh.id = "shadow-x"; sh.shadow = true; sh.poolAddress = "PoolShadow"; sh.entryTimeMs = Date.now() - 60_000;
+  store.addShadow(sh);
+  const oldTs = Date.now() - 120_000;
+  fs.writeFileSync(path.join(dir, "ticks.jsonl"), [{ tradeId: paper.id, tsMs: oldTs - 2000, price: 1, poolSol: 84, source: "poll", stale: false, shadow: false, rpcUsed: "x" }, { tradeId: sh.id, tsMs: oldTs, price: 1, poolSol: 84, source: "ws", stale: false, shadow: true, rpcUsed: "x" }].map((x) => JSON.stringify(x)).join("\n") + "\n");
+  const tg = [];
+  const tgServer = http.createServer((req, res) => { let b = ""; req.on("data", (c) => (b += c)); req.on("end", () => { tg.push({ url: req.url, body: JSON.parse(b || "{}") }); res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true })); }); });
+  await new Promise((r) => tgServer.listen(0, "127.0.0.1", r));
+  const hp = await freePort();
+  const env = workerEnv(dir, 1, hp, { KAIRO_OFFLINE: "1", KAIRO_TICK_STALL_MS: "500", TELEGRAM_BOT_TOKEN: "123:TESTTOKEN", TELEGRAM_CHAT_ID: "42", KAIRO_TELEGRAM_API_BASE: "http://127.0.0.1:" + tgServer.address().port });
+  const sup = spawn(process.execPath, [KAIRO], { env, stdio: "ignore" });
+  try {
+    const h = await waitFor(async () => { const x = await health(hp); return x?.tickStall === true ? x : null; });
+    assert.deepEqual(h.openPositions, { paper: 1, shadow: 1, total: 2 });
+    assert.equal(h.lastTickAtMs, oldTs, "lastTickAt recuperado de la última línea de ticks.jsonl");
+    assert.ok(h.lastTickAt.endsWith("-05:00"));
+    assert.ok(h.tickStalledTradeIds.includes(paper.id) && h.tickStalledTradeIds.includes(sh.id));
+    assert.equal(h.persistence.ticksInFile, 2);
+    assert.equal(h.persistence.ticksRestoredFromFile, true);
+    assert.ok("followupsDroppedOverCap" in h, "followupsDroppedOverCap en /health");
+    assert.equal(h.followupsDroppedOverCap, 0);
+    assert.equal(h.openPositionsDetail.length, 2);
+    const msg = await waitFor(() => tg.find((m) => String(m.body.text).includes("TICK_STALL")));
+    assert.ok(msg.url.endsWith("/sendMessage"));
+    assert.equal(msg.body.chat_id, "42");
+    await waitFor(() => fs.existsSync(path.join(dir, "kairo.log")) && fs.readFileSync(path.join(dir, "kairo.log"), "utf8").includes("TICK_STALL"));
+    const ticksAfter = fs.readFileSync(path.join(dir, "ticks.jsonl"), "utf8").trim().split("\n");
+    assert.equal(ticksAfter.length, 2, "el reinicio no toca ticks.jsonl");
+  } finally { await stopProc(sup); tgServer.close(); }
+});
+
+class FakeWS {
+  static instances = [];
+  constructor(url) { this.url = url; this.sent = []; this.readyState = 0; FakeWS.instances.push(this); setTimeout(() => { this.readyState = 1; this.onopen?.(); }, 0); }
+  send(d) { this.sent.push(JSON.parse(d)); }
+  close() { this.readyState = 3; this.onclose?.({ code: 1000 }); }
+  reply(obj) { this.onmessage?.({ data: JSON.stringify(obj) }); }
+}
+const tickWait = (ms = 5) => new Promise((r) => setTimeout(r, ms));
+
+test("WebSocket: accountSubscribe a tokenVault/solVault; con suscripción viva el precio llega por WS (source \"ws\", ticks ws) y cae limpio a \"poll\" al cortarse; reconecta y re-suscribe", async () => {
+  FakeWS.instances = [];
+  const fx = makePoolFixture();
+  let clock = NOON;
+  const ws = createVaultWsClient({ url: "wss://mainnet.helius-rpc.com/?api-key=SECRETKEY", WebSocketImpl: FakeWS, label: "helius_ws@mainnet.helius-rpc.com", reconnectMs: 20, now: () => clock });
+  const reader = createPoolPriceReader({ rpc: fixtureRpc(fx), ws, now: () => clock });
+  const r1 = await reader.read(POOL_A.pool);
+  assert.equal(r1.source, "poll", "sin suscripción confirmada todavía: polling");
+  await tickWait();
+  const sock = FakeWS.instances[0];
+  assert.equal(sock.sent.length, 2);
+  assert.deepEqual(sock.sent.map((m) => [m.method, m.params[0], m.params[1]]), [["accountSubscribe", POOL_A.tv, { encoding: "base64", commitment: "confirmed" }], ["accountSubscribe", POOL_A.sv, { encoding: "base64", commitment: "confirmed" }]]);
+  sock.reply({ jsonrpc: "2.0", id: sock.sent[0].id, result: 11 });
+  sock.reply({ jsonrpc: "2.0", id: sock.sent[1].id, result: 12 });
+  clock += 2000;
+  const vaultReads = () => fx.calls.filter((c) => c.method === "getMultipleAccounts" && c.params[0].length === 2).length;
+  const n0 = vaultReads();
+  const r2 = await reader.read(POOL_A.pool);
+  assert.equal(r2.source, "ws");
+  assert.equal(r2.rpcUsed, "helius_ws@mainnet.helius-rpc.com");
+  assert.equal(r2.price, 84 / 190e6);
+  // notificación de la bóveda de SOL: 90 SOL
+  sock.reply({ jsonrpc: "2.0", method: "accountNotification", params: { subscription: 12, result: { context: { slot: 777 }, value: { data: [tokenAccData(WSOL_MINT, POOL_A.pool, 90e9), "base64"] } } } });
+  clock += 2000;
+  const r3 = await reader.read(POOL_A.pool);
+  assert.equal(r3.source, "ws");
+  assert.equal(r3.poolSol, 90);
+  assert.equal(r3.price, 90 / 190e6);
+  assert.equal(r3.wsSlot, 777);
+  assert.equal(vaultReads(), n0, "con WS vivo no se hace polling de las bóvedas");
+  const t = poolTrade(); const tick = buildTick(t, r3, { tsMs: clock });
+  assert.equal(tick.source, "ws"); assert.equal(tick.rpcUsed, "helius_ws@mainnet.helius-rpc.com");
+  assert.equal(ws.status().connected, true);
+  assert.equal(ws.status().subscriptions, 2);
+  assert.ok(!JSON.stringify(ws.status()).includes("SECRETKEY"), "la API key del WS nunca sale en el estado");
+  // re-verificación periódica por polling (cada 15 s)
+  clock += 16_000;
+  assert.equal((await reader.read(POOL_A.pool)).source, "poll");
+  // corte del WS ⇒ respaldo por polling, sin errores
+  sock.close();
+  clock += 2000;
+  assert.equal(ws.status().connected, false);
+  const r4 = await reader.read(POOL_A.pool);
+  assert.equal(r4.source, "poll");
+  // reconexión y re-suscripción automática
+  await tickWait(60);
+  const sock2 = FakeWS.instances.at(-1);
+  assert.notEqual(sock2, sock);
+  assert.deepEqual(sock2.sent.filter((m) => m.method === "accountSubscribe").map((m) => m.params[0]).sort(), [POOL_A.tv, POOL_A.sv].sort());
+  sock2.reply({ jsonrpc: "2.0", id: sock2.sent[0].id, result: 21 });
+  sock2.reply({ jsonrpc: "2.0", id: sock2.sent[1].id, result: 22 });
+  clock += 2000;
+  assert.equal((await reader.read(POOL_A.pool)).source, "ws");
+  // posición cerrada ⇒ accountUnsubscribe
+  reader.retainPools([]);
+  assert.deepEqual(sock2.sent.filter((m) => m.method === "accountUnsubscribe").map((m) => m.params[0]).sort(), [21, 22]);
+  ws.close();
+});
+
+test("WebSocket: URL derivada (HELIUS_WS_URL > HELIUS_RPC_URL de Helius https→wss > HELIUS_API_KEY), etiqueta redactada y sin WS nativo cae a polling", async () => {
+  const a = rpcConfigFromEnv({ HELIUS_API_KEY: "k1k1k1" });
+  assert.equal(a.wsUrl, "wss://mainnet.helius-rpc.com/?api-key=k1k1k1");
+  assert.equal(a.wsConfigured, true);
+  assert.equal(a.wsLabel, "helius_ws@mainnet.helius-rpc.com");
+  assert.ok(a.secrets.includes(a.wsUrl));
+  const b = rpcConfigFromEnv({ HELIUS_RPC_URL: "https://mainnet.helius-rpc.com/?api-key=zzzz" });
+  assert.equal(b.wsUrl, "wss://mainnet.helius-rpc.com/?api-key=zzzz");
+  const c = rpcConfigFromEnv({ HELIUS_WS_URL: "wss://atlas.helius-rpc.com/?api-key=q", HELIUS_API_KEY: "k1k1k1" });
+  assert.equal(c.wsUrl, "wss://atlas.helius-rpc.com/?api-key=q");
+  assert.equal(rpcConfigFromEnv({ KAIRO_SOLANA_RPC_URL: "https://my.rpc.example/x", HELIUS_API_KEY: "k1k1k1" }).wsUrl, "", "RPC propio sin HELIUS_WS_URL: sin WS");
+  assert.equal(rpcConfigFromEnv({}).wsConfigured, false);
+  // sin WebSocket disponible el cliente no se activa y el lector sigue con polling
+  const ws = createVaultWsClient({ url: "wss://x", WebSocketImpl: null });
+  assert.equal(ws.configured, false);
+  const reader = createPoolPriceReader({ rpc: fixtureRpc(makePoolFixture()), ws });
+  assert.equal((await reader.read(POOL_A.pool)).source, "poll");
+  assert.equal(typeof globalThis.WebSocket, "function", "Node 22 trae WebSocket nativo (cero dependencias)");
 });

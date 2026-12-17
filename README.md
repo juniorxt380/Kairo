@@ -58,7 +58,7 @@ bajadas graduales de dumps en un bloque), `peakPrice`, `peakPnlPct`, `trailingAc
 **Entrada** (todas obligatorias; en el log quedan todas las razones de rechazo):
 - Aceleración = `vol5m / (vol1h / 12)`, válida en `4 ≤ x < 12`. Sin volumen de la hora → `NO_HOURLY_VOLUME_BASELINE`.
   El 12,00× falso (`vol5m ≥ vol1h`) y todo lo que sea ≥ 12× → `ACCEL_CAPPED_12X`.
-- Liquidez ≥ 300 × $250 = $75.000.
+- Liquidez real ≥ $100.000: `realLiqUsd = poolSol × 2 × SOL/USD` (no la liquidez USD de DexScreener).
 - Precio desde la alerta estrictamente entre −10 % y +2 %.
 - Fecha del pool **de DexScreener** obligatoria (Gecko no la rellena) y pool con al menos 1 hora.
 - Sin compras de 18:00 a 06:00 hora de Bogotá (`bogotaHour >= 18 || bogotaHour < 6`, calculada con
@@ -106,7 +106,7 @@ anteriores (`STOP_LOSS_8PCT`, etc.).
 | `KAIRO_MIN_BUY_RATIO` | `0.65` |
 | `KAIRO_MIN_M5_BUYS` | `10` |
 | `KAIRO_ONLY_PUMP_SUFFIX` | `true` = solo contratos que terminan en `pump` (rechazo `NOT_PUMP_CONTRACT`) |
-| `KAIRO_MIN_LIQUIDITY_USD` / `KAIRO_LIQ_MULT` | `0` (usa multiplicador) / `300` ⇒ piso `$75.000` = control de ejecución |
+| `KAIRO_MIN_LIQUIDITY_USD` / `KAIRO_LIQ_MULT` | `100000` / `400` (solo si el absoluto es 0) ⇒ piso `$100.000` sobre `realLiqUsd` = control de ejecución |
 | `KAIRO_LAYER2_SUPPLY_TRIGGER_PCT` | `5` = suministro en pool >= 5 % dispara verificación de capa 2 (nunca bloquea) |
 | `KAIRO_SOLANA_RPC_URL` / `HELIUS_RPC_URL` / `HELIUS_API_KEY` / `HELIUS_WS_URL` / `FALLBACK_RPC_URL` | primario propio / Helius / respaldo `https://api.mainnet-beta.solana.com` (ver DEPLOY-RAILWAY-ORACLE.md, "Capa on-chain") |
 | `KAIRO_RPC_TIMEOUT_MS` | `1500` (1 reintento contra el respaldo) |

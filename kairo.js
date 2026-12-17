@@ -14,7 +14,7 @@
 // Filtros de entrada (todos configurables por entorno, ver rulesFromEnv):
 //   · Solo contratos Pump.fun (dirección termina en "pump", sensible a mayúsculas)  KAIRO_ONLY_PUMP_SUFFIX=true
 //   · Aceleración >= 12,0× (incluye el 12,00× topeado) bloqueada: ACCEL_CAPPED_12X
-//   · Piso de liquidez $75.000 (300 × $250) = control de ejecución  KAIRO_MIN_LIQUIDITY_USD / KAIRO_LIQ_MULT
+//   · Piso de liquidez $100.000 sobre realLiqUsd = poolSol × 2 × SOL/USD (no la liquidez de DexScreener)  KAIRO_MIN_LIQUIDITY_USD
 //   · Suministro en pool >= 5 % = DISPARADOR de verificación de capa 2 (NUNCA bloquea solo)  KAIRO_LAYER2_SUPPLY_TRIGGER_PCT
 //   · Telemetría de entrada en trades.json: supplyInPool, poolSol, liquidityRatio, migratorSigner, sameSlotBuyer
 //     (null si no hay dato; nunca inventado).
@@ -22,7 +22,10 @@
 // Capa on-chain (Brian), ver DEPLOY-RAILWAY-ORACLE.md:
 //   · RPC: KAIRO_SOLANA_RPC_URL > HELIUS_RPC_URL > HELIUS_API_KEY; respaldo FALLBACK_RPC_URL (mainnet-beta). 1,5 s + 1 reintento. rpcUsed redactado.
 //   · Stop −8 % con precio on-chain del pool PumpSwap (solVault/tokenVault, getMultipleAccounts "confirmed") cada 2 s; DexScreener solo alerta.
-//   · Circuit breaker: 3 fallos o última lectura > 6 s ⇒ noBuy/rpcDegraded; recupera tras 60 s sanos. Sin precio > 10 s ⇒ RPC_BLIND_EXIT.
+//   · WS: accountSubscribe a las bóvedas (HELIUS_WS_URL o derivado de Helius), polling 2 s de respaldo; ticks con source ws|poll|fallback.
+//   · Circuit breaker: 3 fallos (también los de la auditoría antiRug) o última lectura > 6 s ⇒ noBuy/rpcDegraded; recupera tras 60 s sanos.
+//   · Sin precio > 10 s ⇒ RPC_BLIND_EXIT al primer precio válido (o estimado tras KAIRO_BLIND_MAX_WAIT_MS, exitPriceEstimated:true).
+//   · /health: lastTickAt, openPositions {paper, shadow, total}, tickStall (> 6 s sin tick con posiciones ⇒ log + Telegram).
 //   · antiRug FAIL-CLOSED (trade.antiRug): error RPC / dato faltante / > 8 s ⇒ UNVERIFIED ⇒ no compra (reintenta).
 //   · rejects.jsonl (+15 min / +24 h), ticks.jsonl, shadow-tracker.json (compras sombra de bloqueadas) en KAIRO_DATA_DIR.
 //   · node kairo.js --replay-pool <poolAddress> → auditoría antiRug real de un pool en JSON.
@@ -85,8 +88,8 @@ export const RULES = Object.freeze({
   entrySizeUsd: 250,
   minAcceleration: 4,          // aceptado si >= 4
   maxAccelerationExclusive: 12, // rechazado si >= 12 (incluye el 12,00× falso)
-  liquidityMultiple: 300,      // 300 × $250 = $75.000
-  minLiquidityUsd: 0,          // 0 = usa liquidityMultiple × tamaño; > 0 fija el piso en USD (KAIRO_MIN_LIQUIDITY_USD)
+  liquidityMultiple: 400,      // 400 × $250 = $100.000 (solo si minLiquidityUsd = 0)
+  minLiquidityUsd: 100000,     // piso $100.000 sobre realLiqUsd = poolSol × 2 × SOL/USD (NO la liquidez de DexScreener). KAIRO_MIN_LIQUIDITY_USD
   onlyPumpSuffix: true,        // solo contratos Pump.fun: la dirección termina en "pump"
   pumpSuffix: "pump",
   layer2SupplyTriggerPct: 5,   // suministro en pool >= 5 % dispara verificación de capa 2 (no bloquea)
@@ -202,13 +205,29 @@ export function checkAcceleration(vol5m, vol1h, rules = RULES) {
   return ok({ acceleration });
 }
 
-export function checkLiquidity(liquidityUsd, entrySizeUsd = RULES.entrySizeUsd, rules = RULES) {
-  // Piso de liquidez = CONTROL DE EJECUCIÓN (no señal de entrada): 300 × $250 = $75.000 por defecto.
+export const LIQUIDITY_REASON = "LIQUIDITY_BELOW_100K_REAL";
+/**
+ * Piso de liquidez = CONTROL DE EJECUCIÓN sobre la liquidez REAL del pool: realLiqUsd = poolSol × 2 × SOL/USD.
+ * $100.000 por defecto. La liquidez en USD de DexScreener NUNCA decide (solo se guarda como dato informativo).
+ */
+export function checkLiquidity(realLiqUsd, entrySizeUsd = RULES.entrySizeUsd, rules = RULES) {
   const minLiquidityUsd = isPosNum(rules.minLiquidityUsd) ? rules.minLiquidityUsd : rules.liquidityMultiple * entrySizeUsd;
-  if (!isPosNum(liquidityUsd) || liquidityUsd < minLiquidityUsd) {
-    return fail("LIQUIDITY_BELOW_300X", { liquidityUsd, minLiquidityUsd });
+  if (!isPosNum(realLiqUsd) || realLiqUsd < minLiquidityUsd) {
+    return fail(LIQUIDITY_REASON, { realLiqUsd: isPosNum(realLiqUsd) ? realLiqUsd : null, minLiquidityUsd });
   }
-  return ok({ liquidityUsd, minLiquidityUsd });
+  return ok({ realLiqUsd, minLiquidityUsd });
+}
+
+/**
+ * realLiqUsd = poolSol × 2 × SOL/USD. Prioridad: candidate.realLiqUsd (on-chain, de la auditoría) >
+ * SOL del pool según DexScreener (liquidity.quote) × 2 × (priceUsd / priceNative) como prefiltro. Sin datos ⇒ null (no pasa).
+ */
+export function realLiquidityUsd(candidate) {
+  const direct = toNum(candidate?.realLiqUsd);
+  if (isPosNum(direct)) return { realLiqUsd: direct, source: candidate?.realLiqSource ?? "onchain_pool" };
+  const poolSol = toNum(candidate?.poolSol), pUsd = toNum(candidate?.priceUsd), pNat = toNum(candidate?.priceNative);
+  if (isPosNum(poolSol) && isPosNum(pUsd) && isPosNum(pNat)) return { realLiqUsd: round(2 * poolSol * (pUsd / pNat), 2), source: "dexscreener_pool_sol" };
+  return { realLiqUsd: null, source: "unavailable" };
 }
 
 /** Solo contratos Pump.fun: la dirección (sensible a mayúsculas, sin normalizar) termina en "pump". */
@@ -317,9 +336,11 @@ export function evaluateEntry(candidate, { nowMs = Date.now(), trades = [], entr
   metrics.acceleration = acc.acceleration ?? null;
   if (!acc.ok) reasons.push(acc.reason);
 
-  const liq = checkLiquidity(toNum(candidate.liquidityUsd), entrySizeUsd, rules);
+  const rl = realLiquidityUsd(candidate);
+  const liq = checkLiquidity(rl.realLiqUsd, entrySizeUsd, rules);
   metrics.liquidityUsd = toNum(candidate.liquidityUsd);
-  metrics.executionControl = { minLiquidityUsd: liq.minLiquidityUsd, liquidityUsd: metrics.liquidityUsd, passed: liq.ok };
+  metrics.realLiqUsd = rl.realLiqUsd;
+  metrics.executionControl = { minLiquidityUsd: liq.minLiquidityUsd, basis: "realLiqUsd", realLiqUsd: rl.realLiqUsd, realLiqSource: rl.source, dsLiquidityUsd: metrics.liquidityUsd, passed: liq.ok };
   if (!liq.ok) reasons.push(liq.reason);
 
   const px = checkPriceSinceAlert(toNum(candidate.priceUsd), toNum(candidate.alertPrice), rules);
@@ -615,8 +636,8 @@ export function createTrade(candidate, evaluation, { nowMs = Date.now(), sizeUsd
     m5Buys: evaluation.metrics.m5Buys ?? null,
     m5Sells: evaluation.metrics.m5Sells ?? null,
     buyRatio: evaluation.metrics.buyRatio ?? null,
-    // control de ejecución: piso de liquidez $75k (300 × $250)
-    executionControl: evaluation.metrics.executionControl ?? { minLiquidityUsd: rules.minLiquidityUsd > 0 ? rules.minLiquidityUsd : rules.liquidityMultiple * sizeUsd, liquidityUsd: toNum(candidate.liquidityUsd), passed: true },
+    // control de ejecución: piso de liquidez $100k sobre realLiqUsd (poolSol × 2 × SOL/USD)
+    executionControl: evaluation.metrics.executionControl ?? { minLiquidityUsd: rules.minLiquidityUsd > 0 ? rules.minLiquidityUsd : rules.liquidityMultiple * sizeUsd, basis: "realLiqUsd", realLiqUsd: realLiquidityUsd(candidate).realLiqUsd, realLiqSource: realLiquidityUsd(candidate).source, dsLiquidityUsd: toNum(candidate.liquidityUsd), passed: true },
     // telemetría al entrar + disparador de verificación de capa 2 (no bloquea)
     entryTelemetry,
     layer2Verification,
@@ -741,7 +762,7 @@ export function updateTelemetry(trade, price, nowMs, rules = RULES) {
  *  6) solo si sigue abierta y bajo la entrada → Gecko (3 billeteras venden juntas → gecko_3_sellers).
  * Muta `trade` y devuelve { events: [...] }.
  */
-export async function evaluateExit(trade, { nowMs = Date.now(), fetchDirectPoolPrice, fetchGeckoRecentSellers, rules = RULES, log, blindExitMs = null } = {}) {
+export async function evaluateExit(trade, { nowMs = Date.now(), fetchDirectPoolPrice, fetchGeckoRecentSellers, rules = RULES, log, blindExitMs = null, blindMaxWaitMs = null } = {}) {
   const events = [];
   if (trade.status !== "open") return { events };
   let price;
@@ -754,12 +775,30 @@ export async function evaluateExit(trade, { nowMs = Date.now(), fetchDirectPoolP
     price = NaN;
   }
   if (!isPosNum(price)) {
-    // Sin precio fresco > blindExitMs (10 s en el worker) => cierre a ciegas al último precio válido del pool.
+    // RPC_BLIND_EXIT: sin precio fresco > blindExitMs (10 s en el worker) ⇒ se DECIDE salir; se cierra al PRIMER precio válido que vuelva.
+    // Si tras blindMaxWaitMs sigue sin precio, se cierra al último precio conocido marcado como ESTIMADO (nunca como precio exacto).
     const lastOk = Number.isFinite(trade.lastValidPriceMs) ? trade.lastValidPriceMs : trade.entryTimeMs;
+    const px = isPosNum(trade.lastPrice) ? trade.lastPrice : trade.entryPrice;
+    if (trade.blindExitPending) {
+      const waited = nowMs - trade.blindExitTriggeredMs;
+      const maxWait = isPosNum(blindMaxWaitMs) ? blindMaxWaitMs : (isPosNum(blindExitMs) ? blindExitMs * 3 : null);
+      if (isPosNum(maxWait) && waited > maxWait) {
+        closeTrade(trade, px, nowMs, EXIT_REASONS.blind, { lastValidPriceAgeMs: nowMs - lastOk, blindExitMs, blindWaitMs: waited, exitPriceSource: "estimated_last_known", exitPriceEstimated: true, lastKnownPrice: px });
+        trade.exitPriceEstimated = true;
+        trade.exitPriceSource = "estimated_last_known";
+        events.push({ type: "CLOSE", reason: EXIT_REASONS.blind, price: px, estimated: true });
+        return { events };
+      }
+      events.push({ type: "NO_PRICE", blindExitPending: true });
+      return { events };
+    }
     if (isPosNum(blindExitMs) && Number.isFinite(lastOk) && nowMs - lastOk > blindExitMs) {
-      const px = isPosNum(trade.lastPrice) ? trade.lastPrice : trade.entryPrice;
-      closeTrade(trade, px, nowMs, EXIT_REASONS.blind, { lastValidPriceAgeMs: nowMs - lastOk, blindExitMs, exitPriceSource: "last_valid_pool_price" });
-      events.push({ type: "CLOSE", reason: EXIT_REASONS.blind, price: px });
+      trade.blindExitPending = true;
+      trade.blindExitTriggeredMs = nowMs;
+      trade.blindExitLastValidAgeMs = nowMs - lastOk;
+      trade.blindExitLastKnownPrice = px;
+      log?.warn?.("RPC_BLIND_EXIT decidido para " + trade.symbol + ": sin precio fresco hace " + (nowMs - lastOk) + " ms; se cierra al primer precio válido (o estimado tras la espera máxima)");
+      events.push({ type: "BLIND_EXIT_TRIGGERED", lastKnownPrice: px, lastValidPriceAgeMs: nowMs - lastOk });
       return { events };
     }
     events.push({ type: "NO_PRICE" });
@@ -767,6 +806,14 @@ export async function evaluateExit(trade, { nowMs = Date.now(), fetchDirectPoolP
   }
   trade.lastValidPriceMs = nowMs;
   if (reading) { trade.lastPoolSol = reading.poolSol ?? null; trade.lastPriceSource = reading.source ?? null; }
+  if (trade.blindExitPending) {
+    updateTelemetry(trade, price, nowMs, rules);
+    closeTrade(trade, price, nowMs, EXIT_REASONS.blind, { lastValidPriceAgeMs: trade.blindExitLastValidAgeMs, blindExitMs, blindWaitMs: nowMs - trade.blindExitTriggeredMs, exitPriceSource: "first_valid_after_blind", exitPriceEstimated: false, lastKnownPrice: trade.blindExitLastKnownPrice, exitPrice: price, priceSource: reading?.source ?? null });
+    trade.exitPriceEstimated = false;
+    trade.exitPriceSource = "first_valid_after_blind";
+    events.push({ type: "CLOSE", reason: EXIT_REASONS.blind, price });
+    return { events };
+  }
   const wasTrailing = trade.trailingActivated === true;
   updateTelemetry(trade, price, nowMs, rules);
   if (!wasTrailing && trade.trailingActivated) {
@@ -780,7 +827,16 @@ export async function evaluateExit(trade, { nowMs = Date.now(), fetchDirectPoolP
     events.push({ type: "CLOSE", reason, price });
   };
 
-  if (ratio <= rules.crashRatio + EPS) { close(EXIT_REASONS.emergency, { ratio: round(ratio), geckoConsulted: false }); return { events }; }
+  if (ratio <= rules.crashRatio + EPS) {
+    // CRASH −25 %: también guarda precio de disparo, de salida y brecha frente al nivel −25 %.
+    const stopPrice = trade.entryPrice * rules.crashRatio;
+    const stopGapPct = round((price / stopPrice - 1) * 100, 4);
+    trade.triggerPrice = price;
+    trade.stopPrice = stopPrice;
+    trade.stopGapPct = stopGapPct;
+    close(EXIT_REASONS.emergency, { ratio: round(ratio), geckoConsulted: false, triggerPrice: price, stopPrice, exitPrice: price, stopGapPct, priceSource: reading?.source ?? null });
+    return { events };
+  }
 
   if (trade.trailingActivated) {
     const stop = trailingStopPrice(trade, rules);
@@ -826,6 +882,14 @@ export async function evaluateExit(trade, { nowMs = Date.now(), fetchDirectPoolP
 export const PUMPSWAP_PROGRAM_ID = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA";
 export const DEFAULT_FALLBACK_RPC_URL = "https://api.mainnet-beta.solana.com";
 export const DEFAULT_OFFICIAL_MIGRATORS = Object.freeze(["9C4nRvhhVquCKATjDCx5FKvNS9PNgNqgyWy9AcoDjYv5"]);
+export const PUMPFUN_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
+export const SYSTEM_PROGRAM_ID = "11111111111111111111111111111111";
+/**
+ * Cuentas que NO son compradores reales y se filtran de sameSlotBuyers (KAIRO_IGNORED_BUYERS añade más).
+ * 27HFmP7cc… = billetera de sistema que hace una micro-compra (~0,01 fichas / 0,00006 SOL) en TODOS los pools recién migrados
+ * (verificado on-chain en 4FVZJp…, y2SHoR… y en pools de control del migrador oficial).
+ */
+export const DEFAULT_IGNORED_BUYERS = Object.freeze(["27HFmP7ccLadGswvQfvea4o3juLw75cPF4V6jWpHM3MX"]);
 export const ANTIRUG_RULES = Object.freeze({
   pumpSuffix: "pump",
   maxAccelerationExclusive: 12,   // accel >= 12 bloquea
@@ -837,6 +901,10 @@ export const ANTIRUG_RULES = Object.freeze({
   layer2ForcePoolSol: 500,
   maxAuditLatencyMs: 8000,        // auditoría > 8 s → UNVERIFIED → no compra
   sameSlotWindow: 2,              // slots slot..slot+2
+  dustBuyerPct: 1e-6,             // compras < 0,0001 % de las fichas iniciales = polvo (no cuentan como comprador)
+  maxCurveSigPages: 5,            // historial de la bonding curve hasta la migración (1000 firmas/página); más ⇒ BondingCurve.creator
+  maxMintSigPages: 3,             // sin bonding curve: historial del mint
+  maxCreatorTxs: 60,              // transacciones de las cuentas de fichas del creador entre creación y migración
 });
 export const ANTIRUG_FLAGS = Object.freeze({
   noPump: "NO_PUMP_SUFFIX",
@@ -893,14 +961,18 @@ export function rpcConfigFromEnv(env = process.env) {
   if (custom) endpoints.push({ label: "custom_rpc", url: custom });
   else if (helius) endpoints.push({ label: "helius", url: helius });
   if (!endpoints.some((e) => e.url === fallbackUrl)) endpoints.push({ label: fallbackUrl === DEFAULT_FALLBACK_RPC_URL ? "public_rpc" : "fallback_rpc", url: fallbackUrl });
-  const wsUrl = trimStr(env.HELIUS_WS_URL);
+  // WS: HELIUS_WS_URL > HELIUS_RPC_URL de Helius (https → wss) > HELIUS_API_KEY. Solo lectura (accountSubscribe).
+  let wsUrl = trimStr(env.HELIUS_WS_URL);
+  if (!wsUrl && !custom && heliusRpc && /helius-rpc\.com/i.test(heliusRpc)) wsUrl = heliusRpc.replace(/^http/i, "ws");
+  if (!wsUrl && !custom && !heliusRpc && heliusKey) wsUrl = "wss://mainnet.helius-rpc.com/?api-key=" + encodeURIComponent(heliusKey);
   return {
     endpoints,
     wsUrl,
     wsConfigured: Boolean(wsUrl),
     timeoutMs: int(env.KAIRO_RPC_TIMEOUT_MS, 1500),
     heavyTimeoutMs: int(env.KAIRO_RPC_HEAVY_TIMEOUT_MS, 4000),
-    secrets: [heliusKey, heliusRpc, custom, helius, trimStr(env.FALLBACK_RPC_URL), wsUrl].filter((s) => s.length >= 4),
+    wsLabel: wsUrl ? (/helius/i.test(wsUrl) ? "helius_ws@" : "ws@") + hostOf(wsUrl.replace(/^ws/i, "http")) : null,
+    secrets: [heliusKey, encodeURIComponent(heliusKey), heliusRpc, custom, helius, trimStr(env.FALLBACK_RPC_URL), wsUrl, trimStr(env.HELIUS_WS_URL)].filter((s) => s.length >= 4),
   };
 }
 
@@ -1037,6 +1109,8 @@ export function parsePumpSwapPool(base64Data) {
     lpMint: pk(107),
     poolBaseTokenAccount: pk(139),
     poolQuoteTokenAccount: pk(171),
+    // coin_creator (desde la actualización de comisiones del creador): offset 211, tras lp_supply u64. null si no existe o es la cuenta por defecto.
+    coinCreator: buf.length >= 243 && pk(211) !== SYSTEM_PROGRAM_ID ? pk(211) : null,
   };
 }
 
@@ -1077,14 +1151,15 @@ async function resolvePumpSwapMeta(call, poolAddress) {
   if (p.quoteMint === WSOL_MINT) { mint = p.baseMint; tokenVault = p.poolBaseTokenAccount; solVault = p.poolQuoteTokenAccount; }
   else if (p.baseMint === WSOL_MINT) { mint = p.quoteMint; tokenVault = p.poolQuoteTokenAccount; solVault = p.poolBaseTokenAccount; }
   else throw new Error("el pool no cotiza contra WSOL");
-  return { poolAddress, mint, tokenVault, solVault, lpMint: p.lpMint, poolCreator: p.creator };
+  return { poolAddress, mint, tokenVault, solVault, lpMint: p.lpMint, poolCreator: p.creator, coinCreator: p.coinCreator ?? null };
 }
 
 /**
  * Lector del precio on-chain del pool (cada 2 s desde el vigilador): getMultipleAccounts(tokenVault, solVault, commitment "confirmed").
  * Alimenta el circuit breaker. DexScreener NUNCA se usa aquí.
  */
-export function createPoolPriceReader({ rpc, breaker = null, now = Date.now } = {}) {
+export function createPoolPriceReader({ rpc, breaker = null, now = Date.now, ws = null, wsVerifyMs = 15000 } = {}) {
+  const lastPoll = new Map();
   const metaCache = new Map();
   const call = async (m, p) => (await rpc.call(m, p));
   async function meta(poolAddress) {
@@ -1100,6 +1175,17 @@ export function createPoolPriceReader({ rpc, breaker = null, now = Date.now } = 
     try {
       if (!poolAddress) throw new Error("operación sin poolAddress");
       const m = await meta(poolAddress);
+      if (ws?.configured) {
+        ws.ensure([m.tokenVault, m.solVault]);
+        const wt = ws.get(m.tokenVault), wsol = ws.get(m.solVault);
+        const lp = lastPoll.get(poolAddress) ?? 0;
+        // Lectura WS: socket conectado + ambas suscripciones confirmadas; cada wsVerifyMs se re-verifica por polling.
+        if (wt && wsol && now() - lp < wsVerifyMs) {
+          const px = poolPriceFromVaults({ tokenAmountRaw: wt.amount, solAmountRaw: wsol.amount, tokenDecimals: m.tokenDecimals });
+          breaker?.recordSuccess(now());
+          return { ...px, source: "ws", rpcUsed: ws.label, tsMs: now(), wsSlot: Math.max(wt.slot ?? 0, wsol.slot ?? 0) || null };
+        }
+      }
       const r = await call("getMultipleAccounts", [[m.tokenVault, m.solVault], B64_CONFIRMED]);
       const [tv, sv] = r.result?.value ?? [];
       if (!tv || !sv) throw new Error("bóvedas del pool no disponibles");
@@ -1107,13 +1193,17 @@ export function createPoolPriceReader({ rpc, breaker = null, now = Date.now } = 
       const sol = parseTokenAccount(sv.data?.[0]);
       const px = poolPriceFromVaults({ tokenAmountRaw: tok.amount, solAmountRaw: sol.amount, tokenDecimals: m.tokenDecimals });
       breaker?.recordSuccess(now());
+      lastPoll.set(poolAddress, now());
+      if (ws?.configured) { ws.seed(m.tokenVault, tok.amount); ws.seed(m.solVault, sol.amount); }
       return { ...px, source: r.fallback ? "fallback" : "poll", rpcUsed: r.rpcUsed, tsMs: now() };
     } catch (e) {
       breaker?.recordFailure(now());
       throw e;
     }
   }
-  return { read, meta, prime: (poolAddress, m) => metaCache.set(poolAddress, m), cache: metaCache };
+  /** Bóvedas a mantener suscritas por WS (las de las posiciones abiertas). */
+  const retainPools = (pools) => { if (!ws?.configured) return; const keep = []; for (const p of pools) { const m = metaCache.get(p); if (m) keep.push(m.tokenVault, m.solVault); } ws.retain(keep); };
+  return { read, meta, prime: (poolAddress, m) => metaCache.set(poolAddress, m), cache: metaCache, retainPools };
 }
 
 /**
@@ -1175,34 +1265,95 @@ export function emptyAntiRug(poolAddress = null, mint = null) {
   return {
     poolAddress, mint, poolCreateSig: null, poolCreateSlot: null, poolCreateTimeMs: null,
     migratorSigner: null, migratorIsOfficial: null, creatorSigners: [], curveSweepPct: null,
-    sameSlotBuyers: [], sameSlotAbsorbPct: null, sameSlotSolIn: null, buyerCosignedCreate: null,
+    tokenCreatorSigners: [], tokenCreatorSource: null, tokenCreateSig: null, tokenCreateSlot: null, bondingCurve: null, poolCoinCreator: null,
+    creatorCurveTokens: null, totalSupply: null, curveSweepSource: null,
+    sameSlotBuyers: [], sameSlotIgnoredBuyers: [], sameSlotAbsorbPct: null, sameSlotSolIn: null, buyerCosignedCreate: null, cosignedBy: [],
     poolTokens: null, poolSol: null, pctSupplyEnPool: null, realLiqUsd: null, dsLiqUsd: null, ratioDsReal: null,
-    top1HolderPct: null, layer1Status: null, layer2Status: null, flags: [], auditLatencyMs: null, rpcUsed: [],
+    top1HolderPct: null, layer1Status: null, layer2Status: null, flags: [], auditLatencyMs: null, rpcUsed: [], rpcError: null,
   };
+}
+
+const rawAmount = (b) => {
+  const u = b?.uiTokenAmount;
+  if (u?.amount !== undefined && Number.isFinite(Number(u.decimals))) return Number(u.amount) / 10 ** Number(u.decimals);
+  return Number(u?.uiAmountString ?? u?.uiAmount ?? 0);
+};
+/** Cambio neto de fichas del mint por dueño en una transacción ({ owner → delta UI }), incluidas cuentas cerradas en la tx. */
+export function mintDeltasByOwner(meta, keys, mint) {
+  const byIdx = new Map();
+  for (const b of meta?.preTokenBalances || []) if (b.mint === mint) byIdx.set(b.accountIndex, { owner: b.owner, pre: rawAmount(b), post: 0, account: keys[b.accountIndex] });
+  for (const b of meta?.postTokenBalances || []) {
+    if (b.mint !== mint) continue;
+    const e = byIdx.get(b.accountIndex) || { owner: b.owner, pre: 0, post: 0, account: keys[b.accountIndex] };
+    e.post = rawAmount(b); e.owner = e.owner || b.owner;
+    byIdx.set(b.accountIndex, e);
+  }
+  const out = new Map();
+  for (const e of byIdx.values()) if (e.owner) out.set(e.owner, (out.get(e.owner) || 0) + (e.post - e.pre));
+  return { byOwner: out, accounts: [...byIdx.values()] };
+}
+
+/** BondingCurve de pump.fun: 8 discriminador · 5 × u64 (reservas y suministro) · complete u8 (48) · creator (49..81). */
+export function parseBondingCurveCreator(base64Data) {
+  const buf = Buffer.from(String(base64Data ?? ""), "base64");
+  if (buf.length < 81) return null;
+  const c = base58Encode(buf.subarray(49, 81));
+  return c === SYSTEM_PROGRAM_ID ? null : c;
+}
+
+/**
+ * Bonding curve de pump.fun a partir de la transacción de migración: la cuenta de fichas del mint que la migración vacía (pre > 0, post = 0)
+ * y cuyo dueño no es el pool. Solo si el programa de pump.fun aparece en la transacción.
+ */
+export function findBondingCurveInMigration(tx, { mint, poolAddress }) {
+  const keys = keyList(tx).map((k) => k.pubkey);
+  if (!keys.includes(PUMPFUN_PROGRAM_ID)) return null;
+  const post = new Map((tx?.meta?.postTokenBalances || []).filter((b) => b.mint === mint).map((b) => [b.accountIndex, rawAmount(b)]));
+  for (const b of tx?.meta?.preTokenBalances || []) {
+    if (b.mint !== mint || !b.owner || b.owner === poolAddress) continue;
+    if (rawAmount(b) > 0 && !(post.get(b.accountIndex) > 0)) return { curve: b.owner, curveTokenAccount: keys[b.accountIndex], tokensAtMigration: rawAmount(b) };
+  }
+  return null;
 }
 
 /**
  * Auditoría antiRug on-chain de un pool PumpSwap (fail-closed). Definiciones (documentadas en DEPLOY-RAILWAY-ORACLE.md):
- *  · creación = la transacción más antigua del lp_mint del pool (debe tocar el pool); creatorSigners = sus firmantes; migratorSigner = su pagador.
+ *  · creación del pool (= migración) = la transacción más antigua del lp_mint del pool (debe tocar el pool); creatorSigners = sus firmantes; migratorSigner = su pagador.
+ *  · creación del TOKEN = tx create/CreateV2 de pump.fun del MINT: la firma más antigua de la bonding curve (getSignaturesForAddress(curve, before = migración);
+ *    equivale a la firma más antigua del mint sin paginar decenas de miles de swaps posteriores). Sin bonding curve: la firma más antigua del mint.
+ *    tokenCreatorSigners = firmantes de esa tx (sin la llave del propio mint). poolCoinCreator = coin_creator del pool PumpSwap.
+ *  · curveSweepPct = fichas netas que tokenCreatorSigners compraron a la bonding curve entre la creación del token y la migración ÷ suministro total del mint.
  *  · ventana = transacciones de getBlock en slot..slot+2 que tocan el pool (sin la creación).
  *  · sameSlotAbsorbPct = fichas que salieron de la bóveda en la ventana / fichas depositadas en la creación (0..1).
- *  · sameSlotSolIn = SOL que entró a la bóveda de SOL en la ventana.  curveSweepPct = mayor compra de una sola billetera en la ventana / fichas iniciales.
- *  · buyerCosignedCreate = algún comprador o firmante de la ventana también firmó la creación.
+ *  · sameSlotSolIn = SOL que entró a la bóveda de SOL en la ventana.
+ *  · sameSlotBuyers = compradores reales de la ventana (sin cuentas de sistema/comisión ni polvo < dustBuyerPct).
+ *  · buyerCosignedCreate = algún comprador o firmante de la ventana es tokenCreatorSigners o poolCoinCreator.
  *  · top1HolderPct = mayor cuenta de getTokenLargestAccounts sin la bóveda del pool / suministro.
- * Todas las llamadas getTransaction/getBlock usan maxSupportedTransactionVersion: 1.
+ * Todas las llamadas getTransaction/getBlock usan maxSupportedTransactionVersion: 1. Los fallos del RPC alimentan el circuit breaker.
  */
-export async function auditPumpSwapPool({ rpc, poolAddress, expectedMint = null, candidate = null, acceleration = null, officialMigrators = DEFAULT_OFFICIAL_MIGRATORS, rules = ANTIRUG_RULES, now = Date.now, maxSigPages = 3 } = {}) {
+export async function auditPumpSwapPool({ rpc, poolAddress, expectedMint = null, candidate = null, acceleration = null, officialMigrators = DEFAULT_OFFICIAL_MIGRATORS, ignoredBuyers = DEFAULT_IGNORED_BUYERS, rules = ANTIRUG_RULES, now = Date.now, maxSigPages = 3, breaker = null } = {}) {
   const t0 = now();
   const a = emptyAntiRug(poolAddress, expectedMint);
   a.dsLiqUsd = isPosNum(toNum(candidate?.liquidityUsd)) ? toNum(candidate.liquidityUsd) : null;
   const used = new Set();
   let meta = null;
   const deadline = () => { if (now() - t0 > rules.maxAuditLatencyMs) throw new Error("auditoría superó " + rules.maxAuditLatencyMs + " ms"); };
-  const call = async (m, p) => { deadline(); const r = await rpc.call(m, p); used.add(r.rpcUsed); return r.result; };
+  const benign = (e) => e?.attempts?.length && e.attempts.every((x) => [-32007, -32009].includes(x.rpcCode));
+  const call = async (m, p) => {
+    deadline();
+    let r;
+    try { r = await rpc.call(m, p); }
+    catch (e) { if (!benign(e)) breaker?.recordFailure?.(now()); throw e; } // el RPC caído durante la auditoría también abre el breaker
+    breaker?.recordSuccess?.(now());
+    used.add(r.rpcUsed);
+    return r.result;
+  };
+  const TX = { encoding: "jsonParsed", maxSupportedTransactionVersion: 1, commitment: "confirmed" };
   try {
     meta = await resolvePumpSwapMeta(call, poolAddress);
     if (expectedMint && expectedMint !== meta.mint) throw new Error("mint del pool (" + meta.mint + ") distinto del candidato");
     a.mint = meta.mint;
+    a.poolCoinCreator = meta.coinCreator ?? null;
     const vv = await call("getMultipleAccounts", [[meta.tokenVault, meta.solVault, meta.mint], B64_CONFIRMED]);
     const [tv, sv, mv] = vv?.value ?? [];
     if (!tv || !sv || !mv) throw new Error("bóvedas o mint no disponibles");
@@ -1211,12 +1362,14 @@ export async function auditPumpSwapPool({ rpc, poolAddress, expectedMint = null,
     const px = poolPriceFromVaults({ tokenAmountRaw: parseTokenAccount(tv.data?.[0]).amount, solAmountRaw: parseTokenAccount(sv.data?.[0]).amount, tokenDecimals: mint.decimals });
     meta.price = px.price;
     const supplyUi = uiAmount(mint.supply, mint.decimals);
+    a.totalSupply = round(supplyUi, 6);
     a.poolTokens = round(px.poolTokens, 6);
     a.poolSol = round(px.poolSol, 9);
     a.pctSupplyEnPool = supplyUi > 0 ? round(px.poolTokens / supplyUi, 6) : null;
     const pUsd = toNum(candidate?.priceUsd), pNat = toNum(candidate?.priceNative);
     if (isPosNum(pUsd) && isPosNum(pNat)) {
       const solUsd = pUsd / pNat;
+      a.solUsd = round(solUsd, 6);
       a.realLiqUsd = round(2 * px.poolSol * solUsd, 2);
       if (a.dsLiqUsd !== null && a.realLiqUsd > 0) a.ratioDsReal = round(a.dsLiqUsd / a.realLiqUsd, 4);
     }
@@ -1231,7 +1384,7 @@ export async function auditPumpSwapPool({ rpc, poolAddress, expectedMint = null,
       if (page === maxSigPages - 1) throw new Error("historial del lp_mint > " + maxSigPages * 1000 + " firmas");
     }
     if (!oldest) throw new Error("no se encontró la transacción de creación del pool");
-    const tx = await call("getTransaction", [oldest.signature, { encoding: "jsonParsed", maxSupportedTransactionVersion: 1, commitment: "confirmed" }]);
+    const tx = await call("getTransaction", [oldest.signature, TX]);
     const ck = keyList(tx);
     const ckeys = ck.map((k) => k.pubkey);
     if (!ckeys.includes(poolAddress)) throw new Error("la transacción más antigua del lp_mint no toca el pool");
@@ -1243,18 +1396,108 @@ export async function auditPumpSwapPool({ rpc, poolAddress, expectedMint = null,
     a.migratorIsOfficial = a.migratorSigner ? officialMigrators.includes(a.migratorSigner) : null;
     const initialTokens = balDelta(tx.meta, ckeys, meta.tokenVault);
     if (!(initialTokens > 0)) throw new Error("no se pudo leer el depósito inicial de fichas en la creación");
-    // Ventana slot..slot+2 (getBlock, detalle "accounts").
-    const buyers = new Map();
-    const creators = new Set(a.creatorSigners);
-    let absorbed = 0, solIn = 0, cosigned = false;
-    for (let s = a.poolCreateSlot; s <= a.poolCreateSlot + rules.sameSlotWindow; s++) {
-      let blk;
+
+    // Creación del TOKEN (create/CreateV2 de pump.fun) → tokenCreatorSigners.
+    const bc = findBondingCurveInMigration(tx, { mint: meta.mint, poolAddress });
+    a.bondingCurve = bc?.curve ?? null;
+    let tokenCreate = null, historyTooLong = false;
+    {
+      const addr = bc ? bc.curve : meta.mint;
+      const pages = bc ? rules.maxCurveSigPages : rules.maxMintSigPages;
+      let bef = bc ? a.poolCreateSig : undefined;
+      for (let page = 0; page < pages; page++) {
+        const sigs = await call("getSignaturesForAddress", [addr, { limit: 1000, commitment: "confirmed", ...(bef ? { before: bef } : {}) }]);
+        if (!Array.isArray(sigs) || sigs.length === 0) break;
+        tokenCreate = sigs[sigs.length - 1];
+        if (sigs.length < 1000) { bef = null; break; }
+        bef = tokenCreate.signature;
+        if (page === pages - 1) {
+          if (!bc) throw new Error("historial del mint > " + pages * 1000 + " firmas");
+          historyTooLong = true; tokenCreate = null; // curva muy operada: el creador sale de la propia cuenta de la bonding curve
+        }
+      }
+      if (!tokenCreate && bc && !historyTooLong) tokenCreate = { signature: a.poolCreateSig, slot: a.poolCreateSlot }; // la curva solo aparece en la migración
+    }
+    let ctx = null, cKeys = [];
+    if (tokenCreate) {
+      ctx = tokenCreate.signature === a.poolCreateSig ? tx : await call("getTransaction", [tokenCreate.signature, TX]);
+      const cks = keyList(ctx);
+      cKeys = cks.map((k) => k.pubkey);
+      if (!cKeys.includes(meta.mint)) throw new Error("la transacción create no toca el mint");
+      a.tokenCreateSig = tokenCreate.signature;
+      a.tokenCreateSlot = Number(ctx.slot ?? tokenCreate.slot);
+      a.tokenCreateIx = ((ctx.meta?.logMessages || []).map((l) => /Instruction: (CreateV2|Create)\b/.exec(l)?.[1]).find(Boolean)) ?? null;
+      a.tokenCreatorSigners = cks.filter((k) => k.signer && k.pubkey !== meta.mint).map((k) => k.pubkey);
+      a.tokenCreatorSource = "create_tx_signers";
+    } else {
+      // > maxCurveSigPages × 1000 operaciones en la curva: BondingCurve.creator (offset 49) de la cuenta de pump.fun.
+      const cv = (await call("getMultipleAccounts", [[bc.curve], B64_CONFIRMED]))?.value?.[0];
+      const creator = cv && cv.owner === PUMPFUN_PROGRAM_ID ? parseBondingCurveCreator(cv.data?.[0]) : null;
+      if (!creator) throw new Error("historial de la bonding curve > " + rules.maxCurveSigPages * 1000 + " firmas y su cuenta no trae creator");
+      a.tokenCreatorSigners = [creator];
+      a.tokenCreatorSource = "bonding_curve_account_creator";
+    }
+    const tokenCreators = new Set(a.tokenCreatorSigners);
+
+    // curveSweepPct: fichas netas que tokenCreatorSigners compraron a la bonding curve entre creación y migración ÷ suministro total.
+    const sweepTask = (async () => {
+    if (bc && tokenCreators.size) {
+      const accounts = new Set();
+      if (ctx) for (const e of mintDeltasByOwner(ctx.meta, cKeys, meta.mint).accounts) if (tokenCreators.has(e.owner) && e.account) accounts.add(e.account);
+      const owned = await Promise.all([...tokenCreators].map((o) => call("getTokenAccountsByOwner", [o, { mint: meta.mint }, { encoding: "jsonParsed", commitment: "confirmed" }])));
+      for (const r of owned) for (const v of r?.value ?? []) if (v?.pubkey) accounts.add(v.pubkey);
+      const sigSet = new Map();
+      await Promise.all([...accounts].map(async (acct) => {
+        let bef2;
+        for (let page = 0; page < 3; page++) {
+          const sigs = await call("getSignaturesForAddress", [acct, { limit: 1000, commitment: "confirmed", ...(a.tokenCreateSig ? { until: a.tokenCreateSig } : {}), ...(bef2 ? { before: bef2 } : {}) }]);
+          if (!Array.isArray(sigs) || !sigs.length) break;
+          const lo = a.tokenCreateSlot ?? 0;
+          for (const s of sigs) if (!s.err && s.signature !== a.tokenCreateSig && Number(s.slot) >= lo && Number(s.slot) <= a.poolCreateSlot) sigSet.set(s.signature, s);
+          if (sigs.length < 1000 || Number(sigs[sigs.length - 1].slot) < lo) break;
+          bef2 = sigs[sigs.length - 1].signature;
+        }
+      }));
+      if (sigSet.size > rules.maxCreatorTxs) throw new Error("demasiadas transacciones del creador antes de la migración (" + sigSet.size + ")");
+      const txs = ctx ? [ctx] : [];
+      const list = [...sigSet.keys()].filter((sg) => sg !== a.poolCreateSig);
+      for (let i = 0; i < list.length; i += 5) txs.push(...(await Promise.all(list.slice(i, i + 5).map((sg) => call("getTransaction", [sg, TX])))));
+      let net = 0;
+      const seen = new Set();
+      for (const t of txs) {
+        const sig = t?.transaction?.signatures?.[0] ?? null;
+        if (!t || t.meta?.err || (sig && seen.has(sig))) continue;
+        if (sig) seen.add(sig);
+        const keys = keyList(t).map((k) => k.pubkey);
+        if (!keys.includes(bc.curve)) continue; // solo operaciones contra la bonding curve
+        for (const [owner, d] of mintDeltasByOwner(t.meta, keys, meta.mint).byOwner) if (tokenCreators.has(owner)) net += d;
+      }
+      a.creatorCurveTokens = round(Math.max(0, net), 6);
+      a.curveSweepSource = "bonding_curve_creator_buys";
+    } else {
+      a.creatorCurveTokens = 0;
+      a.curveSweepSource = bc ? "no_token_creators" : "no_bonding_curve_in_migration";
+    }
+    a.curveSweepPct = supplyUi > 0 ? round(Math.min(1, a.creatorCurveTokens / supplyUi), 6) : null;
+    })();
+    const blocksTask = Promise.all(Array.from({ length: rules.sameSlotWindow + 1 }, (_, i) => a.poolCreateSlot + i).map(async (s) => {
       try {
-        blk = await call("getBlock", [s, { encoding: "jsonParsed", transactionDetails: "accounts", maxSupportedTransactionVersion: 1, rewards: false, commitment: "confirmed" }]);
+        return await call("getBlock", [s, { encoding: "jsonParsed", transactionDetails: "accounts", maxSupportedTransactionVersion: 1, rewards: false, commitment: "confirmed" }]);
       } catch (e) {
-        if (e?.attempts?.length && e.attempts.every((x) => [-32007, -32009].includes(x.rpcCode))) continue; // slot saltado / sin bloque: ventana vacía
+        if (benign(e)) return null; // slot saltado / sin bloque: ventana vacía
         throw e;
       }
+    }));
+    const largestTask = call("getTokenLargestAccounts", [meta.mint, { commitment: "confirmed" }]);
+    const [, blocks, la] = await Promise.all([sweepTask, blocksTask, largestTask]);
+
+    // Ventana slot..slot+2 (getBlock, detalle "accounts").
+    const buyers = new Map();
+    const creators = new Set([...tokenCreators, ...(a.poolCoinCreator ? [a.poolCoinCreator] : [])]);
+    const ignored = new Set(ignoredBuyers);
+    const cosignedBy = new Set();
+    let absorbed = 0, solIn = 0;
+    for (const blk of blocks) {
       for (const t of blk?.transactions ?? []) {
         if (t?.meta?.err) continue;
         const ks = keyList(t);
@@ -1266,25 +1509,26 @@ export async function auditPumpSwapPool({ rpc, poolAddress, expectedMint = null,
         if (!(vaultDelta < 0)) continue; // solo compras (salen fichas de la bóveda)
         absorbed += -vaultDelta;
         solIn += Math.max(0, balDelta(t.meta, keys, meta.solVault));
-        const signers = ks.filter((k) => k.signer).map((k) => k.pubkey);
-        if (signers.some((x) => creators.has(x))) cosigned = true;
+        for (const x of ks) if (x.signer && creators.has(x.pubkey)) cosignedBy.add(x.pubkey);
         for (const b of t.meta?.postTokenBalances || []) {
           if (b.mint !== meta.mint || !b.owner || b.owner === poolAddress) continue;
           const d = balDelta(t.meta, keys, keys[b.accountIndex]);
           if (d > 0) {
             buyers.set(b.owner, (buyers.get(b.owner) || 0) + d);
-            if (creators.has(b.owner)) cosigned = true;
+            if (creators.has(b.owner)) cosignedBy.add(b.owner);
           }
         }
       }
     }
-    a.sameSlotBuyers = [...buyers.keys()];
+    const dust = initialTokens * rules.dustBuyerPct;
+    a.sameSlotBuyers = [...buyers.entries()].filter(([o, v]) => !ignored.has(o) && v >= dust).map(([o]) => o);
+    a.sameSlotIgnoredBuyers = [...buyers.entries()].filter(([o, v]) => ignored.has(o) || v < dust).map(([o]) => o);
+    a.sameSlotBuyerTokens = Object.fromEntries([...buyers.entries()].map(([o, v]) => [o, round(v, 6)]));
     a.sameSlotAbsorbPct = round(Math.min(1, absorbed / initialTokens), 6);
     a.sameSlotSolIn = round(solIn, 9);
-    a.buyerCosignedCreate = cosigned;
-    a.curveSweepPct = round(Math.min(1, (buyers.size ? Math.max(...buyers.values()) : 0) / initialTokens), 6);
+    a.cosignedBy = [...cosignedBy];
+    a.buyerCosignedCreate = cosignedBy.size > 0;
     // Concentración: mayor tenedor sin la bóveda del pool.
-    const la = await call("getTokenLargestAccounts", [meta.mint, { commitment: "confirmed" }]);
     const top = (la?.value ?? []).filter((x) => x.address !== meta.tokenVault).map((x) => Number(x.uiAmountString ?? x.uiAmount ?? 0)).sort((x, y) => y - x)[0] ?? 0;
     a.top1HolderPct = supplyUi > 0 ? round(top / supplyUi, 6) : null;
   } catch (e) {
@@ -1301,7 +1545,7 @@ export async function auditPumpSwapPool({ rpc, poolAddress, expectedMint = null,
 }
 
 /** Auditor con caché por poolAddress (solo resultados verificados; UNVERIFIED se reintenta en el siguiente ciclo). */
-export function createAntiRugAuditor({ rpc, officialMigrators = DEFAULT_OFFICIAL_MIGRATORS, rules = ANTIRUG_RULES, ttlMs = 10 * 60 * 1000, now = Date.now, audit = auditPumpSwapPool } = {}) {
+export function createAntiRugAuditor({ rpc, officialMigrators = DEFAULT_OFFICIAL_MIGRATORS, ignoredBuyers = DEFAULT_IGNORED_BUYERS, rules = ANTIRUG_RULES, ttlMs = 10 * 60 * 1000, now = Date.now, audit = auditPumpSwapPool, breaker = null } = {}) {
   const cache = new Map();
   return {
     cache,
@@ -1314,11 +1558,211 @@ export function createAntiRugAuditor({ rpc, officialMigrators = DEFAULT_OFFICIAL
         Object.assign(antiRug, { layer1Status: evaluation.layer1Status, layer2Status: evaluation.layer2Status, flags: evaluation.flags });
         return { antiRug, evaluation, meta: hit.meta, cached: true };
       }
-      const res = await audit({ rpc, poolAddress: pool, expectedMint: candidate?.contract ?? null, candidate, acceleration, officialMigrators, rules, now });
+      const res = await audit({ rpc, poolAddress: pool, expectedMint: candidate?.contract ?? null, candidate, acceleration, officialMigrators, ignoredBuyers, rules, now, breaker });
       if (res.evaluation.layer2Status !== "UNVERIFIED") cache.set(pool, { atMs: now(), antiRug: structuredClone(res.antiRug), meta: res.meta });
       for (const [k, v] of cache) if (now() - v.atMs >= ttlMs) cache.delete(k);
       return { ...res, cached: false };
     },
+  };
+}
+
+
+// ───────────────────────────── ticks.jsonl: escritor con estado recuperable + detector de atasco (tickStall) ─────────────────────────────
+/** Última línea JSON válida de un .jsonl (lee solo la cola del archivo). */
+export function readLastJsonlLine(file, tailBytes = 64 * 1024) {
+  let fd;
+  try {
+    fd = fs.openSync(file, "r");
+    const size = fs.fstatSync(fd).size;
+    if (!size) return null;
+    const len = Math.min(size, tailBytes);
+    const buf = Buffer.alloc(len);
+    fs.readSync(fd, buf, 0, len, size - len);
+    const lines = buf.toString("utf8").split("\n").map((l) => l.trim()).filter(Boolean);
+    for (let i = lines.length - 1; i >= 0; i--) { try { return JSON.parse(lines[i]); } catch {} }
+    return null;
+  } catch { return null; } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
+}
+/** Cuenta líneas de un archivo sin cargarlo entero en memoria. */
+export function countFileLines(file) {
+  let fd, n = 0;
+  try {
+    fd = fs.openSync(file, "r");
+    const buf = Buffer.alloc(1 << 16);
+    let r;
+    while ((r = fs.readSync(fd, buf, 0, buf.length, null)) > 0) for (let i = 0; i < r; i++) if (buf[i] === 10) n++;
+    return n;
+  } catch { return 0; } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
+}
+
+/**
+ * Escritor de ticks.jsonl (append-only, rotación por tamaño). Al crearse recupera lastTickAt y el total de líneas del archivo
+ * existente (sobrevive reinicios: el volumen conserva ticks.jsonl).
+ */
+export function createTickLog({ ticksFile, maxBytes = 50 * 1024 * 1024, log, now = Date.now } = {}) {
+  const last = readLastJsonlLine(ticksFile);
+  const st = {
+    lastTickAtMs: Number.isFinite(Number(last?.tsMs)) ? Number(last.tsMs) : null,
+    lastTickTradeId: last?.tradeId ?? null,
+    ticksInFile: countFileLines(ticksFile),
+    ticksWritten: 0,
+    restoredFromFile: Boolean(last),
+  };
+  const byTrade = new Map();
+  return {
+    write(tick) {
+      try {
+        rotateLogIfNeeded(ticksFile, maxBytes, 3);
+        if (!fs.existsSync(ticksFile)) st.ticksInFile = 0;
+        appendJsonl(ticksFile, tick);
+        st.ticksWritten++; st.ticksInFile++;
+        const ts = Number.isFinite(Number(tick?.tsMs)) ? Number(tick.tsMs) : now();
+        st.lastTickAtMs = ts; st.lastTickTradeId = tick?.tradeId ?? null;
+        if (tick?.tradeId) byTrade.set(tick.tradeId, ts);
+        return true;
+      } catch (e) { log?.error?.("No se pudo escribir tick: " + e.message); return false; }
+    },
+    lastTickFor(tradeId) { return byTrade.get(tradeId) ?? null; },
+    forget(tradeId) { byTrade.delete(tradeId); },
+    state() { return { ...st, lastTickAt: st.lastTickAtMs !== null ? toBogotaISO(st.lastTickAtMs) : null }; },
+  };
+}
+
+/**
+ * Salud de ticks: openPositions { paper, shadow, total } y tickStall = hay posiciones abiertas y alguna lleva > stallMs sin tick
+ * (referencia por posición = su último tick, o el último tick global / su apertura / el arranque del proceso, lo más reciente).
+ */
+export function computeTickHealth({ paper = [], shadow = [], tickLog = null, lastTickAtMs = null, nowMs = Date.now(), stallMs = 6000, startedAtMs = 0 } = {}) {
+  const lastGlobal = tickLog ? tickLog.state().lastTickAtMs : lastTickAtMs;
+  const all = [...paper.map((t) => ({ t, shadow: false })), ...shadow.map((t) => ({ t, shadow: true }))];
+  const stalled = [];
+  let maxAgeMs = 0;
+  for (const { t } of all) {
+    const own = tickLog?.lastTickFor?.(t.id) ?? null;
+    const ref = Math.max(own ?? (Number.isFinite(lastGlobal) ? lastGlobal : -Infinity), Number(t.entryTimeMs) || 0, Number(startedAtMs) || 0);
+    const age = nowMs - ref;
+    maxAgeMs = Math.max(maxAgeMs, age);
+    if (age > stallMs) stalled.push(t.id);
+  }
+  const openPositions = { paper: paper.length, shadow: shadow.length, total: all.length };
+  return {
+    lastTickAt: Number.isFinite(lastGlobal) ? toBogotaISO(lastGlobal) : null,
+    lastTickAtMs: Number.isFinite(lastGlobal) ? lastGlobal : null,
+    openPositions,
+    tickStall: all.length > 0 && stalled.length > 0,
+    tickStallMs: stallMs,
+    tickStalledTradeIds: stalled,
+    tickMaxAgeMs: all.length ? maxAgeMs : null,
+  };
+}
+
+/** Avisa (log + Telegram) cuando tickStall pasa a true, y repite como mucho cada cooldownMs mientras siga atascado. */
+export function createTickStallAlerter({ log, notify = null, now = Date.now, cooldownMs = 5 * 60 * 1000 } = {}) {
+  let stalled = false, lastAlertMs = null, alerts = 0;
+  return {
+    check(h) {
+      const t = now();
+      if (h.tickStall) {
+        if (!stalled || lastAlertMs === null || t - lastAlertMs >= cooldownMs) {
+          const msg = "TICK_STALL: " + h.openPositions.total + " posiciones abiertas (papel " + h.openPositions.paper + ", sombra " + h.openPositions.shadow + ") sin tick en > " + h.tickStallMs + " ms · lastTickAt " + (h.lastTickAt ?? "nunca") + " · " + h.tickStalledTradeIds.join(",");
+          log?.warn?.(msg);
+          alerts++; lastAlertMs = t;
+          if (notify) { try { void Promise.resolve(notify("⚠️ KAIRO " + msg)).catch(() => {}); } catch {} }
+        }
+        stalled = true;
+      } else {
+        if (stalled) log?.info?.("TICK_STALL resuelto: ticks de nuevo al día · lastTickAt " + (h.lastTickAt ?? "nunca"));
+        stalled = false;
+      }
+      return { stalled, alerts, lastAlertMs };
+    },
+    get alerts() { return alerts; },
+  };
+}
+
+// ───────────────────────────── WebSocket (accountSubscribe a las bóvedas) — Node 22: WebSocket nativo, cero dependencias ─────────────────────────────
+/**
+ * Cliente WS de Solana: accountSubscribe (base64, confirmed) a solVault/tokenVault de cada posición abierta. Guarda el último saldo
+ * de cada bóveda. El polling cada 2 s sigue siendo el respaldo: si el WS no está conectado o una bóveda no tiene suscripción
+ * confirmada + valor, el lector usa getMultipleAccounts (source "poll"/"fallback").
+ */
+export function createVaultWsClient({ url, WebSocketImpl = globalThis.WebSocket, log, now = Date.now, reconnectMs = 3000, label = null, redact = (t) => String(t) } = {}) {
+  const subs = new Map(); // account → { reqId, subId, amount, slot, updatedMs, viaWs }
+  const pending = new Map(); // reqId → account
+  const bySubId = new Map();
+  const st = { connected: false, opens: 0, closes: 0, messages: 0, notifications: 0, lastMessageAtMs: null, lastError: null };
+  let ws = null, reqId = 0, closedByUser = false, timer = null;
+  const wsLabel = label || (url ? "ws@" + hostOf(String(url).replace(/^ws/, "http")) : null);
+  const sendSub = (acct) => {
+    const s = subs.get(acct);
+    if (!ws || !st.connected || !s) return;
+    const id = ++reqId;
+    s.reqId = id; s.subId = null;
+    pending.set(id, acct);
+    try { ws.send(JSON.stringify({ jsonrpc: "2.0", id, method: "accountSubscribe", params: [acct, { encoding: "base64", commitment: "confirmed" }] })); }
+    catch (e) { st.lastError = redact(e?.message || e); }
+  };
+  const connect = () => {
+    if (!url || typeof WebSocketImpl !== "function" || closedByUser) return;
+    try { ws = new WebSocketImpl(url); } catch (e) { st.lastError = redact(e?.message || e); schedule(); return; }
+    ws.onopen = () => { st.connected = true; st.opens++; for (const acct of subs.keys()) sendSub(acct); log?.info?.("WS conectado (" + wsLabel + "), " + subs.size + " bóvedas"); };
+    ws.onmessage = (ev) => {
+      st.messages++; st.lastMessageAtMs = now();
+      let m; try { m = JSON.parse(typeof ev?.data === "string" ? ev.data : String(ev?.data)); } catch { return; }
+      if (m && m.id !== undefined && pending.has(m.id)) {
+        const acct = pending.get(m.id); pending.delete(m.id);
+        const s = subs.get(acct);
+        if (s && typeof m.result === "number") { s.subId = m.result; bySubId.set(m.result, acct); }
+        else if (m.error) st.lastError = redact(JSON.stringify(m.error));
+        return;
+      }
+      if (m?.method === "accountNotification") {
+        const acct = bySubId.get(m.params?.subscription);
+        const s = acct ? subs.get(acct) : null;
+        const v = m.params?.result?.value;
+        if (!s || !v?.data?.[0]) return;
+        try {
+          s.amount = parseTokenAccount(v.data[0]).amount; s.slot = m.params.result.context?.slot ?? null; s.updatedMs = now(); s.viaWs = true;
+          st.notifications++;
+        } catch (e) { st.lastError = redact(e?.message || e); }
+      }
+    };
+    ws.onerror = (e) => { st.lastError = redact(e?.message || e?.error?.message || "error WS"); };
+    ws.onclose = () => {
+      const was = st.connected;
+      st.connected = false; st.closes++;
+      for (const s of subs.values()) { s.subId = null; }
+      bySubId.clear(); pending.clear();
+      if (was) log?.warn?.("WS desconectado (" + wsLabel + "): el polling cada 2 s sigue como respaldo; reconexión en " + reconnectMs + " ms");
+      schedule();
+    };
+  };
+  const schedule = () => { if (closedByUser || timer) return; timer = setTimeout(() => { timer = null; connect(); }, reconnectMs); timer.unref?.(); };
+  return {
+    configured: Boolean(url && typeof WebSocketImpl === "function"),
+    label: wsLabel,
+    /** Asegura suscripción a estas cuentas (abre el socket la primera vez). */
+    ensure(accounts) {
+      if (!url || typeof WebSocketImpl !== "function") return;
+      for (const a of accounts) if (!subs.has(a)) { subs.set(a, { reqId: null, subId: null, amount: null, slot: null, updatedMs: null, viaWs: false }); sendSub(a); }
+      if (!ws && !timer) connect();
+    },
+    /** Semilla desde el polling (no cuenta como lectura WS hasta que la suscripción está confirmada). */
+    seed(account, amount) { const s = subs.get(account); if (s && (s.amount === null || !s.viaWs)) { s.amount = amount; s.updatedMs = now(); } },
+    /** Valor vivo: socket conectado + suscripción confirmada + saldo conocido. */
+    get(account) { const s = subs.get(account); return st.connected && s && s.subId !== null && s.amount !== null ? { amount: s.amount, slot: s.slot, updatedMs: s.updatedMs, viaWs: s.viaWs } : null; },
+    /** Se queda solo con estas cuentas (accountUnsubscribe del resto). */
+    retain(accounts) {
+      const keep = new Set(accounts);
+      for (const [a, s] of subs) if (!keep.has(a)) {
+        if (s.subId !== null && ws && st.connected) { try { ws.send(JSON.stringify({ jsonrpc: "2.0", id: ++reqId, method: "accountUnsubscribe", params: [s.subId] })); } catch {} }
+        if (s.subId !== null) bySubId.delete(s.subId);
+        subs.delete(a);
+      }
+    },
+    status() { return { configured: Boolean(url), url: wsLabel, connected: st.connected, subscriptions: [...subs.values()].filter((s) => s.subId !== null).length, tracked: subs.size, opens: st.opens, closes: st.closes, messages: st.messages, notifications: st.notifications, lastMessageAt: st.lastMessageAtMs ? toBogotaISO(st.lastMessageAtMs) : null, lastError: st.lastError }; },
+    close() { closedByUser = true; if (timer) clearTimeout(timer); timer = null; try { ws?.close(); } catch {} },
+    _subs: subs,
   };
 }
 
@@ -1549,6 +1993,10 @@ export function getConfig(env = process.env) {
       ? (env.KAIRO_OFFICIAL_MIGRATORS || "").split(",").map((s) => s.trim()).filter(Boolean)
       : [...DEFAULT_OFFICIAL_MIGRATORS],
     blindExitMs: int(env.KAIRO_BLIND_EXIT_MS, 10000),
+    blindMaxWaitMs: int(env.KAIRO_BLIND_MAX_WAIT_MS, 30000),
+    tickStallMs: int(env.KAIRO_TICK_STALL_MS, 6000),
+    tickStallAlertCooldownMs: int(env.KAIRO_TICK_STALL_ALERT_COOLDOWN_MS, 5 * 60 * 1000),
+    ignoredBuyers: [...new Set([...DEFAULT_IGNORED_BUYERS, ...(env.KAIRO_IGNORED_BUYERS || "").split(",").map((s) => s.trim()).filter(Boolean)])],
     cbFailThreshold: Math.max(1, Math.floor(int(env.KAIRO_RPC_CB_FAIL_THRESHOLD, 3))),
     cbStaleMs: int(env.KAIRO_RPC_CB_STALE_MS, 6000),
     cbRecoveryMs: int(env.KAIRO_RPC_CB_RECOVERY_MS, 60000),
@@ -1577,6 +2025,8 @@ export function telegramConfig(env = process.env) {
     chatId,
     configured: Boolean(token && chatId),
     timeoutMs: Number.isFinite(t) && t > 0 ? t : 5000,
+    // Solo para pruebas de integración (servidor simulado); en producción siempre https://api.telegram.org.
+    ...(String(env.KAIRO_TELEGRAM_API_BASE ?? "").trim() ? { apiBase: String(env.KAIRO_TELEGRAM_API_BASE).trim() } : {}),
   };
 }
 
@@ -1653,13 +2103,13 @@ export function formatCloseAlert(trade) {
  * Notificador de Telegram. `fetchImpl` es inyectable para pruebas.
  * send() NUNCA lanza ni rechaza: devuelve { ok, skipped?, error? }. Timeout corto (5 s).
  */
-export function createTelegramNotifier({ token = "", chatId = "", fetchImpl = globalThis.fetch, timeoutMs = 5000, log } = {}) {
+export function createTelegramNotifier({ token = "", chatId = "", fetchImpl = globalThis.fetch, timeoutMs = 5000, log, apiBase = TELEGRAM_API } = {}) {
   token = String(token ?? "").trim();
   chatId = String(chatId ?? "").trim(); // string: conserva el "-" de supergrupos/canales
   const configured = Boolean(token && chatId);
   const post = async (text) => {
     try {
-      const res = await fetchImpl(`${TELEGRAM_API}/bot${token}/sendMessage`, {
+      const res = await fetchImpl(`${apiBase}/bot${token}/sendMessage`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true }),
@@ -1922,16 +2372,20 @@ async function runWorker() {
   const rpcCfg = cfg.rpc;
   const rpc = createSolanaRpc({ endpoints: rpcCfg.endpoints, timeoutMs: rpcCfg.timeoutMs, heavyTimeoutMs: rpcCfg.heavyTimeoutMs, secrets: rpcCfg.secrets });
   const breaker = createRpcCircuitBreaker({ failThreshold: cfg.cbFailThreshold, staleMs: cfg.cbStaleMs, recoveryMs: cfg.cbRecoveryMs });
-  const poolReader = createPoolPriceReader({ rpc, breaker });
-  const auditor = createAntiRugAuditor({ rpc, officialMigrators: cfg.officialMigrators });
+  // WebSocket nativo (Node 22) a las bóvedas de las posiciones abiertas; el polling cada 2 s queda como respaldo.
+  const wsClient = rpcCfg.wsUrl && typeof globalThis.WebSocket === "function" && !cfg.offline
+    ? createVaultWsClient({ url: rpcCfg.wsUrl, log, label: rpcCfg.wsLabel, redact: rpc.redact })
+    : null;
+  const poolReader = createPoolPriceReader({ rpc, breaker, ws: wsClient });
+  // Los fallos del RPC durante la auditoría antiRug también alimentan el circuit breaker.
+  const auditor = createAntiRugAuditor({ rpc, officialMigrators: cfg.officialMigrators, ignoredBuyers: cfg.ignoredBuyers, breaker });
   try { ensureDataFiles([cfg.rejectsFile, cfg.ticksFile]); } catch (e) { log.error("No se pudieron crear rejects.jsonl / ticks.jsonl: " + e.message); }
   const store = createRejectsStore({ rejectsFile: cfg.rejectsFile, shadowFile: cfg.shadowFile, autoSave: false, log });
   try { if (!fs.existsSync(cfg.shadowFile)) store.save(); } catch (e) { log.error("No se pudo crear shadow-tracker.json: " + e.message); }
-  let ticksWritten = 0;
-  const writeTick = (tick) => {
-    try { rotateLogIfNeeded(cfg.ticksFile, cfg.ticksMaxBytes, 3); appendJsonl(cfg.ticksFile, tick); ticksWritten++; }
-    catch (e) { log.error("No se pudo escribir tick: " + e.message); }
-  };
+  // ticks.jsonl: lastTickAt y total de líneas se recuperan del archivo del volumen al arrancar.
+  const tickLog = createTickLog({ ticksFile: cfg.ticksFile, maxBytes: cfg.ticksMaxBytes, log });
+  const writeTick = (tick) => tickLog.write(tick);
+  const stallAlerter = createTickStallAlerter({ log, notify: (text) => telegram.send(text), cooldownMs: cfg.tickStallAlertCooldownMs });
   const candValues = (cand, extra = {}) => ({
     priceUsd: cand.priceUsd ?? null, alertPrice: cand.alertPrice ?? null, liquidityUsd: cand.liquidityUsd ?? null, vol5m: cand.vol5m ?? null, vol1h: cand.vol1h ?? null,
     acceleration: computeAcceleration(cand.vol5m, cand.vol1h), priceChange5mPct: cand.priceChange5mPct ?? null, priceChange1hPct: cand.priceChange1hPct ?? null,
@@ -1973,6 +2427,8 @@ async function runWorker() {
   if (!fs.existsSync(cfg.bookFile)) { try { persist(); } catch (e) { log.error(`No se pudo crear el libro ${cfg.bookFile}: ${e.message}`); } }
 
   let lastHeartbeatWriteMs = Date.now();
+  const tickHealthNow = (nowMs = Date.now()) => computeTickHealth({ paper: openTrades(), shadow: store.openShadows(), tickLog, nowMs, stallMs: cfg.tickStallMs, startedAtMs: startedAt });
+  const checkTickStall = () => { try { if (!cfg.offline || openTrades().length || store.openShadows().length) stallAlerter.check(tickHealthNow()); } catch (e) { log.error("tickStall: " + e.message); } };
   const healthPayload = () => {
     const now = Date.now();
     const ageMs = Math.max(0, now - lastHeartbeatWriteMs);
@@ -1997,7 +2453,8 @@ async function runWorker() {
       lastWatchAt: state.lastWatchAt ? toBogotaISO(state.lastWatchAt) : null,
       watchCycles: state.watchCycles,
       noBuyWindowNow: isNoBuyWindow(Date.now()),
-      openPositions: openTrades().map((t) => ({ symbol: t.symbol, contract: t.contract, entryPrice: t.entryPrice, lastPrice: t.lastPrice, peakPrice: t.peakPrice ?? null, trailingActivated: t.trailingActivated === true, trailingStopPrice: t.trailingStopPrice ?? null, entryTime: t.entryTime })),
+      ...tickHealthNow(now),
+      openPositionsDetail: [...openTrades(), ...store.openShadows()].map((t) => ({ id: t.id, shadow: t.shadow === true, symbol: t.symbol, contract: t.contract, entryPrice: t.entryPrice, lastPrice: t.lastPrice, lastPriceSource: t.lastPriceSource ?? null, peakPrice: t.peakPrice ?? null, trailingActivated: t.trailingActivated === true, trailingStopPrice: t.trailingStopPrice ?? null, blindExitPending: t.blindExitPending === true, entryTime: t.entryTime })),
       openCount: openTrades().length,
       closedCount: book.trades.filter((t) => t.status === "closed").length,
       noBuy: breaker.snapshot().noBuy,
@@ -2008,6 +2465,7 @@ async function runWorker() {
         endpoints: rpc.endpoints,
         heliusConfigured: rpcCfg.endpoints.some((e) => e.label === "helius"),
         wsConfigured: rpcCfg.wsConfigured,
+        ws: wsClient ? wsClient.status() : { configured: rpcCfg.wsConfigured, active: false },
         timeoutMs: rpcCfg.timeoutMs,
         probing: !cfg.offline,
         circuitBreaker: breaker.snapshot(),
@@ -2020,7 +2478,7 @@ async function runWorker() {
       },
       antiRug: { failClosed: true, officialMigrators: cfg.officialMigrators, cachedPools: auditor.cache.size },
       stopLoss: { priceSource: "pumpswap_pool_getMultipleAccounts_confirmed", pollMs: cfg.exitPollMs, stopPct: -8, blindExitMs: cfg.blindExitMs },
-      persistence: { dataDir: cfg.dataDir, tradesFile: cfg.bookFile, rejectsFile: cfg.rejectsFile, ticksFile: cfg.ticksFile, shadowFile: cfg.shadowFile, ticksWritten },
+      persistence: { dataDir: cfg.dataDir, tradesFile: cfg.bookFile, rejectsFile: cfg.rejectsFile, ticksFile: cfg.ticksFile, shadowFile: cfg.shadowFile, ticksWritten: tickLog.state().ticksWritten, ticksInFile: tickLog.state().ticksInFile, ticksRestoredFromFile: tickLog.state().restoredFromFile },
       ...store.summary(),
       lastError: state.lastError,
       heartbeatAgeSec: Math.round(ageMs / 1000),
@@ -2032,6 +2490,7 @@ async function runWorker() {
   };
   const writeHeartbeat = () => {
     lastHeartbeatWriteMs = Date.now();
+    checkTickStall();
     try { if (store.openShadows().length) store.save(); else store.flush(); } catch (e) { log.error("No se pudo guardar shadow-tracker.json: " + e.message); } // sobrevive reinicios
     try { writeJsonAtomic(cfg.heartbeatFile, healthPayload()); } catch (e) { log.error(`No se pudo escribir heartbeat: ${e.message}`); }
   };
@@ -2040,7 +2499,7 @@ async function runWorker() {
   else log.warn(TELEGRAM_DISABLED_NOTICE);
   log.info(`Reglas: flujo comprador >= ${Math.round(rules.minBuyRatio * 100)} % y >= ${rules.minM5Buys} compras en 5m · trailing desde +${rules.trailingActivatePct} % (suelo +${rules.trailingFloorPct} %, ${rules.trailingDropPct} % bajo el máximo) · stop -8 % · emergencia -25 %.`);
   log.info(`Filtros: solo contratos "${rules.pumpSuffix}" ${rules.onlyPumpSuffix ? "ACTIVO" : "desactivado"} · aceleración >= ${rules.maxAccelerationExclusive}× bloqueada · piso de liquidez $${rules.minLiquidityUsd > 0 ? rules.minLiquidityUsd : rules.liquidityMultiple * cfg.entrySizeUsd} (control de ejecución) · suministro en pool >= ${rules.layer2SupplyTriggerPct} % dispara capa 2 (sin bloqueo automático) · antiRug on-chain fail-closed (ver línea RPC Solana).`);
-  log.info("RPC Solana: primario " + rpc.primary + " · respaldo " + rpc.fallback + " · timeout " + rpcCfg.timeoutMs + " ms + 1 reintento · WS " + (rpcCfg.wsConfigured ? "configurado (no usado: polling cada 2 s)" : "no configurado") + " · antiRug FAIL-CLOSED · stop -8 % con precio on-chain del pool (solVault/tokenVault) · circuit breaker " + cfg.cbFailThreshold + " fallos / >" + cfg.cbStaleMs + " ms → noBuy, recupera tras " + cfg.cbRecoveryMs + " ms sanos · RPC_BLIND_EXIT > " + cfg.blindExitMs + " ms.");
+  log.info("RPC Solana: primario " + rpc.primary + " · respaldo " + rpc.fallback + " · timeout " + rpcCfg.timeoutMs + " ms + 1 reintento · WS " + (rpcCfg.wsConfigured ? (wsClient ? "accountSubscribe a las bóvedas (" + rpcCfg.wsLabel + ") + polling 2 s de respaldo" : "configurado pero inactivo") : "no configurado") + " · antiRug FAIL-CLOSED · stop -8 % con precio on-chain del pool (solVault/tokenVault) · circuit breaker " + cfg.cbFailThreshold + " fallos / >" + cfg.cbStaleMs + " ms → noBuy, recupera tras " + cfg.cbRecoveryMs + " ms sanos · RPC_BLIND_EXIT > " + cfg.blindExitMs + " ms.");
   log.info("Persistencia: " + cfg.bookFile + " · " + cfg.rejectsFile + " · " + cfg.ticksFile + " · " + cfg.shadowFile);
   log.info(`Worker arrancado (reinicio #${restarts}) en modo PAPEL. Escáner cada ${cfg.scanIntervalMs} ms, vigilador cada ${cfg.exitPollMs} ms. Libro: ${cfg.bookFile} (${book.trades.length} operaciones, ${openTrades().length} abiertas).`);
 
@@ -2148,7 +2607,16 @@ async function runWorker() {
         }
         continue;
       }
+      // Piso de liquidez $100k sobre la liquidez REAL on-chain: realLiqUsd = poolSol (bóveda) × 2 × SOL/USD.
+      const liqReal = checkLiquidity(ar.realLiqUsd, cfg.entrySizeUsd, rules);
+      if (!liqReal.ok) {
+        stats.rejected[liqReal.reason] = (stats.rejected[liqReal.reason] || 0) + 1;
+        recordReject(cand, [liqReal.reason], { retryable: ar.realLiqUsd == null, antiRug: ar, metrics: ev.metrics, extra: { realLiqUsd: ar.realLiqUsd, poolSol: ar.poolSol, minLiquidityUsd: liqReal.minLiquidityUsd } });
+        if (lastReasons.get(akey) !== liqReal.reason) { lastReasons.set(akey, liqReal.reason); log.info("RECHAZADO " + cand.symbol + " (" + cand.contract + "): " + liqReal.reason + " · realLiqUsd " + ar.realLiqUsd + " (poolSol " + ar.poolSol + ") < $" + liqReal.minLiquidityUsd); }
+        continue;
+      }
       const trade = createTrade(cand, ev, { nowMs: Date.now(), sizeUsd: cfg.entrySizeUsd, rules, onchain: null });
+      trade.executionControl = { ...trade.executionControl, realLiqUsd: ar.realLiqUsd, realLiqSource: "onchain_pool", poolSol: ar.poolSol, passed: true };
       trade.antiRug = ar;
       trade.flags = ar.flags;
       applyPoolEntryPrice(trade, { price: audit.meta.price, poolSol: ar.poolSol, nowMs: Date.now(), priceUsd: cand.priceUsd });
@@ -2195,11 +2663,14 @@ async function runWorker() {
           rules,
           log,
           blindExitMs: cfg.blindExitMs,
+          blindMaxWaitMs: cfg.blindMaxWaitMs,
         });
         for (const e of events) {
+          if (e.type === "BLIND_EXIT_TRIGGERED") log.warn("RPC_BLIND_EXIT " + (trade.shadow ? "[SOMBRA] " : "") + trade.symbol + ": salida decidida (sin precio hace " + e.lastValidPriceAgeMs + " ms); se cierra al primer precio válido");
           if (e.type === "TRAILING_ACTIVATED") log.info("TRAILING ACTIVO " + (trade.shadow ? "[SOMBRA] " : "") + trade.symbol + " a " + e.price + " · máximo " + e.peakPrice + " · stop trailing " + e.trailingStopPrice);
           if (e.type === "CLOSE") {
-            log.info("CIERRE " + (trade.shadow ? "[SOMBRA] " : "") + trade.symbol + " por " + e.reason + " a " + e.price + " · resultado " + trade.resultPct + "% ($" + trade.resultUsd + ") · MFE " + trade.mfePct + "% · MAE " + trade.maePct + "%" + (trade.stopGapPct != null ? " · stopGap " + trade.stopGapPct + "%" : ""));
+            tickLog.forget(trade.id);
+            log.info("CIERRE " + (trade.shadow ? "[SOMBRA] " : "") + trade.symbol + " por " + e.reason + " a " + e.price + (trade.exitPriceEstimated ? " (ESTIMADO: último precio conocido)" : "") + " · resultado " + trade.resultPct + "% ($" + trade.resultUsd + ") · MFE " + trade.mfePct + "% · MAE " + trade.maePct + "%" + (trade.stopGapPct != null ? " · stopGap " + trade.stopGapPct + "%" : ""));
             if (trade.shadow) store.onShadowClosed(trade);
             else void telegram.notifyClose(trade).catch(() => {}); // nunca bloquea ni tumba el vigilador
           }
@@ -2209,7 +2680,9 @@ async function runWorker() {
         inFlight.delete(trade.id);
       }
     }));
+    poolReader.retainPools([...openTrades(), ...store.openShadows()].map((t) => t.poolAddress).filter(Boolean));
     breaker.evaluate(Date.now());
+    checkTickStall();
   }
 
   // ── Seguimiento de rechazados a +15 min y +24 h (precio DexScreener: solo seguimiento, nunca stop).
@@ -2279,6 +2752,7 @@ async function runWorker() {
     log.info(`Worker recibió ${sig}: deteniendo escáner y vigilador, guardando libro.`);
     for (const t of Object.values(timers)) clearTimeout(t);
     clearInterval(hb);
+    try { wsClient?.close(); } catch {}
     try { store.save(); } catch {}
     try { persist(); } catch (e) { log.error(`No se pudo guardar el libro al salir: ${e.message}`); }
     const hbFinal = { ...healthPayload(), ok: false, stoppedAt: toBogotaISO(Date.now()) };
@@ -2441,7 +2915,7 @@ async function runReplayPool(args) {
     const pair = data?.pairs?.[0] ?? data?.pair ?? null;
     if (pair) { candidate = pairToCandidate(pair, cfg); dexscreener = "ok"; } else dexscreener = "pair_not_found";
   } catch (e) { dexscreener = "error: " + e.message; }
-  const res = await auditPumpSwapPool({ rpc, poolAddress: pool, expectedMint: mint, candidate, officialMigrators: cfg.officialMigrators });
+  const res = await auditPumpSwapPool({ rpc, poolAddress: pool, expectedMint: mint, candidate, officialMigrators: cfg.officialMigrators, ignoredBuyers: cfg.ignoredBuyers });
   const out = {
     replay: true, mode: "paper", at: toBogotaISO(Date.now()), poolAddress: pool,
     rpcEndpoints: rpc.endpoints, officialMigrators: cfg.officialMigrators, dexscreener,
