@@ -446,7 +446,7 @@ export function healthView(health, { source = null, dashboardUptimeSec = null } 
     telegramConfigured: h.telegramConfigured ?? null,
     heliusConfigured: h.heliusConfigured ?? h.rpc?.heliusConfigured ?? null,
     circuitBreaker: cb ? { state: cb.state ?? null, consecutiveFailures: cb.consecutiveFailures ?? null, trips: cb.trips ?? null, noBuy: cb.noBuy ?? h.noBuy ?? null, lastTripReason: cb.lastTripReason ?? null } : null,
-    rpc: h.rpc ? { primary: h.rpc.primary ?? null, fallback: h.rpc.fallback ?? null, wsConfigured: h.rpc.wsConfigured ?? null, wsActive: h.rpc.wsActive ?? h.rpc.ws?.active ?? null, calls: h.rpc.calls ?? null, failures: h.rpc.failures ?? null, fallbackUsed: h.rpc.fallbackUsed ?? null, lastRpcUsed: h.rpc.lastRpcUsed ?? null, lastLatencyMs: h.rpc.lastLatencyMs ?? null, lastError: h.rpc.lastError ?? null } : null,
+    rpc: h.rpc ? { primary: h.rpc.primary ?? null, fallback: h.rpc.fallback ?? null, wsConfigured: h.rpc.wsConfigured ?? null, wsActive: h.rpc.wsActive ?? h.rpc.ws?.active ?? null, calls: h.rpc.calls ?? null, failures: h.rpc.failures ?? null, fallbackUsed: h.rpc.fallbackUsed ?? null, lastRpcUsed: h.rpc.lastRpcUsed ?? null, lastLatencyMs: h.rpc.lastLatencyMs ?? null, lastError: h.rpc.lastError ?? null, callsLastMin: h.rpc.callsLastMin ?? null, budgetPerMin: h.rpc.budgetPerMin ?? null, rateLimit429Count: h.rpc.rateLimit429Count ?? null, deferredLow: h.rpc.deferredLow ?? null, wsReverifyMs: h.rpc.wsReverifyMs ?? null } : null,
     rpcDegraded: h.rpcDegraded ?? null,
     noBuy: h.noBuy ?? null,
     noBuyWindowNow: h.noBuyWindowNow ?? null,
@@ -478,10 +478,13 @@ export const SENSITIVE_RE = /(TOKEN|KEY|SECRET|PASSWORD|PASSWD|PRIVATE|CREDENTIA
 /** URLs que suelen llevar la clave embebida (p. ej. ?api-key=) se tratan como secretas aunque el nombre no lo diga. */
 export const URL_SECRET_VARS = Object.freeze(["HELIUS_RPC_URL", "HELIUS_WS_URL", "FALLBACK_RPC_URL", "KAIRO_SOLANA_RPC_URL", "KAIRO_PUBLIC_SOLANA_RPC_URL", "DATABASE_URL"]);
 export const MASK = "••••••••";
+/** Identificadores que no son claves pero no deben salir en el endpoint público (ronda 2: el chat de Telegram). */
+export const PRIVATE_ID_VARS = Object.freeze(["TELEGRAM_CHAT_ID"]);
 
 export function isSensitive(name, value) {
   if (SENSITIVE_RE.test(name)) return true;
   if (URL_SECRET_VARS.includes(name)) return true;
+  if (PRIVATE_ID_VARS.includes(name)) return true;
   if (typeof value === "string" && /(api[-_]?key|token|secret|password)=|\/\/[^/\s:@]+:[^/\s@]+@/i.test(value)) return true;
   return false;
 }

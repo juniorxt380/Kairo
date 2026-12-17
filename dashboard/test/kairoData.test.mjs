@@ -166,7 +166,8 @@ test("enmascarado estricto de secretos", () => {
   assert.equal(by.HELIUS_RPC_URL.value, undefined);
   assert.equal(by.RAILWAY_API_TOKEN.masked, "••••••••");
   assert.equal(by.KAIRO_ADMIN_KEY.editable, false);
-  assert.equal(by.TELEGRAM_CHAT_ID.value, "12345");
+  assert.deepEqual(by.TELEGRAM_CHAT_ID, { name: "TELEGRAM_CHAT_ID", sensitive: true, configured: true, masked: "••••••••", editable: true });
+  assert.ok(!json.includes("12345"), "TELEGRAM_CHAT_ID nunca se filtra");
   assert.equal(by.KAIRO_OFFICIAL_MIGRATORS.value, env.KAIRO_OFFICIAL_MIGRATORS);
   assert.equal(describeVar("HELIUS_API_KEY", {}).configured, false);
   assert.equal(describeVar("HELIUS_API_KEY", {}).masked, null);

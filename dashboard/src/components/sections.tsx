@@ -76,6 +76,7 @@ export function HealthSection({ d }: { d: any }) {
         <li><span>Respaldo</span><span className="kv-v">{h.rpc?.fallback ?? dash}</span></li>
         <li><span>WebSocket</span><span className="kv-v">{h.rpc ? (h.rpc.wsActive ? "activo" : h.rpc.wsConfigured ? "configurado" : "no configurado") : dash}</span></li>
         <li><span>Llamadas / fallos</span><span className="kv-v num">{fmtNum(h.rpc?.calls)} / <span className={h.rpc?.failures ? "neg" : ""}>{fmtNum(h.rpc?.failures)}</span></span></li>
+        <li><span>Presupuesto RPC</span><span className="kv-v num">{isNum(h.rpc?.callsLastMin) && isNum(h.rpc?.budgetPerMin) ? h.rpc.callsLastMin + " / " + h.rpc.budgetPerMin + " por min · 429: " + (h.rpc.rateLimit429Count ?? 0) : dash}</span></li>
         <li><span>Última latencia</span><span className="kv-v num">{isNum(h.rpc?.lastLatencyMs) ? h.rpc.lastLatencyMs + " ms" : dash}</span></li>
       </ul>
       <div className="grid3 mt">

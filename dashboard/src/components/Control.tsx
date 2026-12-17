@@ -24,7 +24,7 @@ export function ControlSection({ runningMode }: { runningMode: string | null }) 
     setBusy(true); setMsg(null);
     try {
       let r;
-      if (confirm.kind === "mode") r = await postJson("/api/control/mode", { mode: confirm.mode, confirm: true }, adminKey);
+      if (confirm.kind === "mode") r = await postJson("/api/control/mode", confirm.mode === "live" ? { mode: "live", confirm: true, confirmText: typed } : { mode: confirm.mode, confirm: true }, adminKey);
       else if (confirm.kind === "redeploy") r = await postJson("/api/control/redeploy", { confirm: true }, adminKey);
       else r = await postJson("/api/control/vars", { name: confirm.name, value: confirm.value }, adminKey);
       const b: any = r.body;
@@ -89,14 +89,14 @@ export function ControlSection({ runningMode }: { runningMode: string | null }) 
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             {confirm.kind === "mode" && (<>
               <h3>{confirm.mode === "live" ? "Pasar KAIRO a LIVE" : "Volver KAIRO a PAPER"}</h3>
-              {confirm.mode === "live" ? <p className="warn-box">Atención: en LIVE las órdenes usan dinero real. Se actualizará <span className="mono">KAIRO_MODE=live</span> en Railway y el servicio se redesplegará. Escribe <b className="mono">LIVE</b> para confirmar.</p> : <p>Se actualizará <span className="mono">KAIRO_MODE=paper</span> en Railway y el servicio se redesplegará.</p>}
+              {confirm.mode === "live" ? <p className="warn-box">Riesgo: en LIVE las órdenes usan DINERO REAL y las pérdidas son reales. Se actualizará <span className="mono">KAIRO_MODE=live</span> en Railway y el servicio se redesplegará. Requiere la clave de administrador y escribir <b className="mono">LIVE</b> para confirmar.</p> : <p>Se actualizará <span className="mono">KAIRO_MODE=paper</span> en Railway y el servicio se redesplegará.</p>}
               {needsTyped && <input className="inp mono" value={typed} onChange={(e) => setTyped(e.target.value)} placeholder="LIVE" autoFocus />}
             </>)}
             {confirm.kind === "redeploy" && (<><h3>Forzar redeploy</h3><p>Railway reiniciará el servicio <span className="mono">kairo</span> (worker + panel). El volumen <span className="mono">/app/data</span> se conserva.</p></>)}
             {confirm.kind === "var" && (<><h3>Actualizar {confirm.name}</h3><p>{confirm.sensitive ? "El nuevo valor secreto se enviará a Railway y no se mostrará en ningún lado." : <>Nuevo valor: <span className="mono">{confirm.value}</span></>}</p></>)}
             <div className="row gap end mt">
               <button className="btn ghost" disabled={busy} onClick={() => { setConfirm(null); setTyped(""); }}>Cancelar</button>
-              <button className={"btn " + (confirm.kind === "mode" && confirm.mode === "live" ? "danger" : "primary")} disabled={busy || (needsTyped && typed !== "LIVE")} onClick={run}>{busy ? "Enviando…" : "Confirmar"}</button>
+              <button className={"btn " + (confirm.kind === "mode" && confirm.mode === "live" ? "danger" : "primary")} disabled={busy || (needsTyped && (typed !== "LIVE" || !adminKey))} onClick={run}>{busy ? "Enviando…" : "Confirmar"}</button>
             </div>
           </div>
         </div>

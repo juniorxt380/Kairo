@@ -127,13 +127,13 @@ test("GET /api/control/vars nunca devuelve secretos", async () => {
     assertNoSecrets(text, base + "/api/control/vars");
     const body = JSON.parse(text);
     const by = Object.fromEntries(body.vars.map((v) => [v.name, v]));
-    for (const n of ["TELEGRAM_BOT_TOKEN", "HELIUS_API_KEY", "HELIUS_RPC_URL", "HELIUS_WS_URL", "KAIRO_ADMIN_KEY"]) {
+    for (const n of ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "HELIUS_API_KEY", "HELIUS_RPC_URL", "HELIUS_WS_URL", "KAIRO_ADMIN_KEY"]) {
       assert.equal(by[n].sensitive, true, n);
       assert.equal(by[n].masked, "••••••••", n);
       assert.equal(by[n].configured, true, n);
       assert.equal("value" in by[n], false, n);
     }
-    assert.equal(by.TELEGRAM_CHAT_ID.value, "12345");
+    assert.ok(!text.includes("12345"), "el chat ID de Telegram nunca sale en el endpoint público");
     assert.equal(by.KAIRO_MODE.value, "paper");
   }
   const a = await (await fetch(baseA + "/api/control/vars")).json();
@@ -150,8 +150,15 @@ test("POST /api/control/mode: clave admin + confirmación + Railway variableUpse
   assert.equal((await post(baseA, "/api/control/mode", { mode: "live", confirm: true }, "mala")).status, 401);
   assert.equal((await post(baseA, "/api/control/mode", { mode: "live" }, SECRETS.KAIRO_ADMIN_KEY)).status, 400);
   assert.equal((await post(baseA, "/api/control/mode", { mode: "turbo", confirm: true }, SECRETS.KAIRO_ADMIN_KEY)).status, 400);
+  // live exige además confirmText "LIVE" (clave admin + confirmación explícita reforzada)
   const before = railway.calls.length;
-  const r = await post(baseA, "/api/control/mode", { mode: "live", confirm: true }, SECRETS.KAIRO_ADMIN_KEY);
+  const noText = await post(baseA, "/api/control/mode", { mode: "live", confirm: true }, SECRETS.KAIRO_ADMIN_KEY);
+  assert.equal(noText.status, 400);
+  assert.equal((await noText.json()).error, "live_confirmation_text_required");
+  assert.equal((await post(baseA, "/api/control/mode", { mode: "live", confirm: true, confirmText: "live" }, SECRETS.KAIRO_ADMIN_KEY)).status, 400);
+  assert.equal((await post(baseA, "/api/control/mode", { mode: "live", confirm: true, confirmText: "LIVE" })).status, 401, "sin clave admin no basta el texto");
+  assert.equal(railway.calls.length, before, "nada llegó a Railway sin la confirmación completa");
+  const r = await post(baseA, "/api/control/mode", { mode: "live", confirm: true, confirmText: "LIVE" }, SECRETS.KAIRO_ADMIN_KEY);
   const b = await r.json();
   assert.equal(r.status, 200);
   assert.equal(b.ok, true);
@@ -162,7 +169,7 @@ test("POST /api/control/mode: clave admin + confirmación + Railway variableUpse
   assert.match(call.body.query, /variableUpsert/);
   assert.deepEqual(call.body.variables.input, { projectId: "proj-1", environmentId: "env-1", serviceId: "svc-1", name: "KAIRO_MODE", value: "live" });
   // sin token de Railway: estado real, sin fingir éxito
-  const rb = await post(baseB, "/api/control/mode", { mode: "live", confirm: true }, SECRETS.KAIRO_ADMIN_KEY);
+  const rb = await post(baseB, "/api/control/mode", { mode: "live", confirm: true, confirmText: "LIVE" }, SECRETS.KAIRO_ADMIN_KEY);
   assert.equal(rb.status, 503);
   const bb = await rb.json();
   assert.equal(bb.ok, false);

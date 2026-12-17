@@ -902,7 +902,7 @@ export const ANTIRUG_RULES = Object.freeze({
   maxAuditLatencyMs: 8000,        // auditoría > 8 s → UNVERIFIED → no compra
   sameSlotWindow: 2,              // slots slot..slot+2
   dustBuyerPct: 1e-6,             // compras < 0,0001 % de las fichas iniciales = polvo (no cuentan como comprador)
-  maxCurveSigPages: 5,            // historial de la bonding curve hasta la migración (1000 firmas/página); más ⇒ BondingCurve.creator
+  maxCurveSigPages: 5,            // sin índice de Helius: historial de la bonding curve hasta la migración (1000 firmas/página); más ⇒ CREATOR_UNRESOLVED (UNVERIFIED)
   maxMintSigPages: 3,             // sin bonding curve: historial del mint
   maxCreatorTxs: 60,              // transacciones de las cuentas de fichas del creador entre creación y migración
 });
@@ -918,6 +918,7 @@ export const ANTIRUG_FLAGS = Object.freeze({
   rpcError: "RPC_ERROR",
   latency: "AUDIT_LATENCY_GT_8S",
   missing: "ONCHAIN_DATA_MISSING",
+  creatorUnresolved: "CREATOR_UNRESOLVED",
 });
 export const REJECT_REASONS = Object.freeze({
   rpcDegraded: "RPC_DEGRADED_NO_BUY",
@@ -971,6 +972,17 @@ export function rpcConfigFromEnv(env = process.env) {
     wsConfigured: Boolean(wsUrl),
     timeoutMs: int(env.KAIRO_RPC_TIMEOUT_MS, 1500),
     heavyTimeoutMs: int(env.KAIRO_RPC_HEAVY_TIMEOUT_MS, 4000),
+    // Re-verificación por polling con WS vivo: <= 5000 ms (por debajo de los 10 s de RPC_BLIND_EXIT).
+    wsReverifyMs: clampWsReverifyMs(int(env.KAIRO_WS_REVERIFY_MS, WS_REVERIFY_MAX_MS)),
+    // Presupuesto RPC por minuto y backoff ante 429.
+    budget: {
+      maxCallsPerMin: int(env.KAIRO_RPC_MAX_CALLS_PER_MIN, 240),
+      reservedHighPerMin: int(env.KAIRO_RPC_RESERVED_HIGH_PER_MIN, 60),
+      reservedNormalPerMin: int(env.KAIRO_RPC_RESERVED_NORMAL_PER_MIN, 60),
+      retries429: Math.floor(int(env.KAIRO_RPC_429_RETRIES, 2)),
+      backoffBaseMs: int(env.KAIRO_RPC_BACKOFF_BASE_MS, 250),
+      backoffMaxMs: int(env.KAIRO_RPC_BACKOFF_MAX_MS, 2000),
+    },
     wsLabel: wsUrl ? (/helius/i.test(wsUrl) ? "helius_ws@" : "ws@") + hostOf(wsUrl.replace(/^ws/i, "http")) : null,
     secrets: [heliusKey, encodeURIComponent(heliusKey), heliusRpc, custom, helius, trimStr(env.FALLBACK_RPC_URL), wsUrl, trimStr(env.HELIUS_WS_URL)].filter((s) => s.length >= 4),
   };
@@ -994,45 +1006,105 @@ export class RpcError extends Error {
   constructor(message, { method, attempts = [] } = {}) { super(message); this.name = "RpcError"; this.method = method; this.attempts = attempts; }
 }
 
+/** Presupuesto de llamadas RPC por minuto (ventana deslizante de 60 s) con prioridades. */
+export const RPC_PRIORITIES = Object.freeze(["high", "normal", "low"]);
 /**
  * Cliente JSON-RPC mínimo con timeout, 1 reintento contra el respaldo (HTTP 429/5xx, red, timeout o error JSON-RPC)
  * y rpcUsed (etiqueta redactada) en cada respuesta.
+ * Control de uso (auditoría de Brian, ronda 2):
+ *  · Presupuesto por minuto (ventana deslizante de 60 s, KAIRO_RPC_MAX_CALLS_PER_MIN, 240 por defecto) con prioridades:
+ *      high   = monitor de precios/stops de las posiciones en papel → nunca se difiere;
+ *      normal = auditoría antiRug y sonda de salud → hasta budget − reservedHighPerMin;
+ *      low    = seguimiento de compras sombra (rechazos bloqueados) → hasta budget − reservedHighPerMin − reservedNormalPerMin.
+ *    Sin cupo, la llamada NO sale: RpcError { budgetExceeded: true } (el llamador la difiere; no alimenta el circuit breaker).
+ *  · HTTP 429: backoff exponencial con jitter (respeta Retry-After, con tope) y reintento en el mismo endpoint antes de caer al respaldo.
  */
-export function createSolanaRpc({ endpoints, timeoutMs = 1500, heavyTimeoutMs = 4000, heavyMethods = ["getBlock"], fetchImpl = globalThis.fetch, secrets = [], now = Date.now } = {}) {
+export function createSolanaRpc({
+  endpoints, timeoutMs = 1500, heavyTimeoutMs = 4000, heavyMethods = ["getBlock"], fetchImpl = globalThis.fetch, secrets = [], now = Date.now,
+  maxCallsPerMin = 240, reservedHighPerMin = 60, reservedNormalPerMin = 60, retries429 = 2, backoffBaseMs = 250, backoffMaxMs = 2000,
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)), random = Math.random,
+} = {}) {
   if (!Array.isArray(endpoints) || endpoints.length === 0) throw new Error("createSolanaRpc: sin endpoints");
   let id = 0;
   const primary = endpoints[0];
   const fallback = endpoints[endpoints.length - 1];
   const attemptsPlan = [primary, fallback]; // 1 intento + 1 reintento contra el respaldo (si solo hay respaldo, se reintenta en él)
-  const stats = { calls: 0, ok: 0, failures: 0, fallbackUsed: 0, lastRpcUsed: null, lastError: null, lastOkMs: null, lastLatencyMs: null };
+  const stats = { calls: 0, ok: 0, failures: 0, fallbackUsed: 0, lastRpcUsed: null, lastError: null, lastOkMs: null, lastLatencyMs: null, rateLimit429Count: 0, backoffRetries: 0, budgetDeferred: { normal: 0, low: 0 }, lastBackoffMs: null };
   const redact = (t) => redactRpcText(t, secrets);
+  const budgetPerMin = Math.max(1, Math.floor(maxCallsPerMin));
+  const reserveHigh = Math.max(0, Math.min(budgetPerMin, Math.floor(reservedHighPerMin)));
+  const reserveNormal = Math.max(0, Math.min(budgetPerMin - reserveHigh, Math.floor(reservedNormalPerMin)));
+  const caps = { high: Infinity, normal: budgetPerMin - reserveHigh, low: budgetPerMin - reserveHigh - reserveNormal };
+  const window = []; // marcas de tiempo de cada petición HTTP enviada (últimos 60 s)
+  const prune = (t = now()) => { while (window.length && t - window[0] >= 60000) window.shift(); };
+  const callsLastMin = () => { prune(); return window.length; };
+  const prio = (p) => (RPC_PRIORITIES.includes(p) ? p : "normal");
+  /** ¿Hay cupo para n peticiones con esta prioridad? */
+  const canSpend = (priority = "normal", n = 1) => { const p = prio(priority); return p === "high" || callsLastMin() + n <= caps[p]; };
+  const isHelius = (ep) => /helius/i.test(ep.label) || /helius-rpc\.com/i.test(hostOf(ep.url));
   async function callOne(ep, method, params) {
     const to = heavyMethods.includes(method) ? Math.max(timeoutMs, heavyTimeoutMs) : timeoutMs;
+    window.push(now());
     const res = await fetchImpl(ep.url, {
       method: "POST",
       headers: { "content-type": "application/json", accept: "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }),
       signal: AbortSignal.timeout(to),
     });
-    if (!res.ok) throw new Error("HTTP " + res.status);
+    if (!res.ok) {
+      const ra = res.headers?.get?.("retry-after");
+      throw Object.assign(new Error("HTTP " + res.status), { httpStatus: res.status, retryAfter: ra ?? null });
+    }
     const j = await res.json();
     if (j?.error) throw Object.assign(new Error(("JSON-RPC " + (j.error.code ?? "") + " " + (j.error.message ?? "")).trim()), { rpcCode: j.error.code });
     return j.result;
   }
-  async function call(method, params = []) {
+  /** Espera ante 429: Retry-After (s o fecha HTTP) con tope backoffMaxMs; si no, base·2^k con jitter (50–100 %). */
+  const backoffMs = (attempt, retryAfter) => {
+    if (retryAfter !== null && retryAfter !== undefined && String(retryAfter).trim() !== "") {
+      const secs = Number(retryAfter);
+      const ms = Number.isFinite(secs) ? secs * 1000 : Date.parse(String(retryAfter)) - now();
+      if (Number.isFinite(ms)) return Math.max(0, Math.min(backoffMaxMs, Math.round(ms)));
+    }
+    const exp = Math.min(backoffMaxMs, backoffBaseMs * 2 ** attempt);
+    return Math.max(1, Math.round(exp * (0.5 + random() * 0.5)));
+  };
+  /**
+   * opts.priority = "high" | "normal" | "low" (presupuesto); opts.primaryOnly = true ⇒ sin respaldo (métodos exclusivos de Helius).
+   */
+  async function call(method, params = [], opts = {}) {
+    const priority = prio(opts.priority);
+    if (!canSpend(priority)) {
+      if (priority !== "high") stats.budgetDeferred[priority]++;
+      throw Object.assign(new RpcError(method + ": presupuesto RPC agotado (" + callsLastMin() + "/" + budgetPerMin + " por minuto, prioridad " + priority + "); se difiere", { method, attempts: [] }), { budgetExceeded: true, priority });
+    }
     stats.calls++;
     const attempts = [];
-    for (let i = 0; i < attemptsPlan.length; i++) {
-      const ep = attemptsPlan[i];
-      const t0 = now();
-      try {
-        const result = await callOne(ep, method, params);
-        const rpcUsed = describeRpcEndpoint(ep);
-        stats.ok++; stats.lastRpcUsed = rpcUsed; stats.lastOkMs = now(); stats.lastLatencyMs = now() - t0;
-        if (i > 0) stats.fallbackUsed++;
-        return { result, rpcUsed, fallback: i > 0, attempts, latencyMs: now() - t0 };
-      } catch (e) {
-        attempts.push({ rpcUsed: describeRpcEndpoint(ep), error: redact(e?.message || e), rpcCode: e?.rpcCode ?? null });
+    const plan = opts.primaryOnly ? [primary] : attemptsPlan;
+    for (let i = 0; i < plan.length; i++) {
+      const ep = plan[i];
+      for (let k = 0; ; k++) {
+        const t0 = now();
+        try {
+          const result = await callOne(ep, method, params);
+          const rpcUsed = describeRpcEndpoint(ep);
+          stats.ok++; stats.lastRpcUsed = rpcUsed; stats.lastOkMs = now(); stats.lastLatencyMs = now() - t0;
+          if (i > 0) stats.fallbackUsed++;
+          return { result, rpcUsed, fallback: i > 0, attempts, latencyMs: now() - t0 };
+        } catch (e) {
+          attempts.push({ rpcUsed: describeRpcEndpoint(ep), error: redact(e?.message || e), rpcCode: e?.rpcCode ?? null, httpStatus: e?.httpStatus ?? null });
+          if (e?.httpStatus === 429) {
+            stats.rateLimit429Count++;
+            // Backoff + reintento en el MISMO endpoint (si queda cupo); agotados los reintentos se cae al respaldo.
+            if (k < retries429 && canSpend(priority)) {
+              const w = backoffMs(k, e.retryAfter);
+              stats.backoffRetries++; stats.lastBackoffMs = w;
+              await sleep(w);
+              continue;
+            }
+          }
+          break;
+        }
       }
     }
     stats.failures++;
@@ -1040,7 +1112,16 @@ export function createSolanaRpc({ endpoints, timeoutMs = 1500, heavyTimeoutMs = 
     stats.lastError = msg;
     throw new RpcError(msg, { method, attempts });
   }
-  return { call, stats, redact, endpoints: endpoints.map(describeRpcEndpoint), primary: describeRpcEndpoint(primary), fallback: describeRpcEndpoint(fallback) };
+  const budget = () => ({
+    callsLastMin: callsLastMin(), budgetPerMin, reservedHighPerMin: reserveHigh, reservedNormalPerMin: reserveNormal,
+    capNormalPerMin: caps.normal, capLowPerMin: caps.low, rateLimit429Count: stats.rateLimit429Count, backoffRetries: stats.backoffRetries,
+    lastBackoffMs: stats.lastBackoffMs, deferredNormal: stats.budgetDeferred.normal, deferredLow: stats.budgetDeferred.low,
+  });
+  return {
+    call, stats, redact, canSpend, budget, callsLastMin,
+    primaryIsHelius: isHelius(primary),
+    endpoints: endpoints.map(describeRpcEndpoint), primary: describeRpcEndpoint(primary), fallback: describeRpcEndpoint(fallback),
+  };
 }
 
 /**
@@ -1154,39 +1235,54 @@ async function resolvePumpSwapMeta(call, poolAddress) {
   return { poolAddress, mint, tokenVault, solVault, lpMint: p.lpMint, poolCreator: p.creator, coinCreator: p.coinCreator ?? null };
 }
 
+/** Re-verificación por polling con WS vivo: 5 s por defecto y NUNCA más de 5 s (por debajo de los 10 s de RPC_BLIND_EXIT). */
+export const WS_REVERIFY_MAX_MS = 5000;
+export function clampWsReverifyMs(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return WS_REVERIFY_MAX_MS;
+  return Math.max(500, Math.min(WS_REVERIFY_MAX_MS, Math.floor(n)));
+}
+
 /**
  * Lector del precio on-chain del pool (cada 2 s desde el vigilador): getMultipleAccounts(tokenVault, solVault, commitment "confirmed").
  * Alimenta el circuit breaker. DexScreener NUNCA se usa aquí.
+ * source: "ws" SOLO si ambos saldos vienen de una accountNotification real; la lectura sembrada por HTTP siempre sale "poll"/"fallback".
+ * Con WS vivo se re-verifica por polling cada wsVerifyMs (<= 5000 ms).
+ * read(pool, { priority }) usa el presupuesto RPC (high = posiciones en papel, low = sombras). Un aplazamiento por presupuesto no
+ * alimenta el circuit breaker.
  */
-export function createPoolPriceReader({ rpc, breaker = null, now = Date.now, ws = null, wsVerifyMs = 15000 } = {}) {
+export function createPoolPriceReader({ rpc, breaker = null, now = Date.now, ws = null, wsVerifyMs = WS_REVERIFY_MAX_MS } = {}) {
+  const verifyMs = clampWsReverifyMs(wsVerifyMs);
   const lastPoll = new Map();
   const metaCache = new Map();
-  const call = async (m, p) => (await rpc.call(m, p));
-  async function meta(poolAddress) {
+  const call = async (m, p, priority = "normal") => (await rpc.call(m, p, { priority }));
+  async function meta(poolAddress, priority = "normal") {
     if (metaCache.has(poolAddress)) return metaCache.get(poolAddress);
-    const out = await resolvePumpSwapMeta(async (m, p) => (await call(m, p)).result, poolAddress);
-    const mintAcc = (await call("getMultipleAccounts", [[out.mint], B64_CONFIRMED])).result?.value?.[0];
+    const out = await resolvePumpSwapMeta(async (m, p) => (await call(m, p, priority)).result, poolAddress);
+    const mintAcc = (await call("getMultipleAccounts", [[out.mint], B64_CONFIRMED], priority)).result?.value?.[0];
     if (!mintAcc) throw new Error("mint no encontrado");
     out.tokenDecimals = parseMintAccount(mintAcc.data?.[0]).decimals;
     metaCache.set(poolAddress, out);
     return out;
   }
-  async function read(poolAddress) {
+  async function read(poolAddress, opts = {}) {
+    const priority = opts.priority ?? "normal";
     try {
       if (!poolAddress) throw new Error("operación sin poolAddress");
-      const m = await meta(poolAddress);
+      const m = await meta(poolAddress, priority);
       if (ws?.configured) {
         ws.ensure([m.tokenVault, m.solVault]);
         const wt = ws.get(m.tokenVault), wsol = ws.get(m.solVault);
         const lp = lastPoll.get(poolAddress) ?? 0;
-        // Lectura WS: socket conectado + ambas suscripciones confirmadas; cada wsVerifyMs se re-verifica por polling.
-        if (wt && wsol && now() - lp < wsVerifyMs) {
+        // Lectura WS: socket conectado + ambas suscripciones confirmadas + AMBOS saldos llegados por accountNotification real
+        // (una semilla del polling nunca sale como "ws"); cada verifyMs (<= 5 s) se re-verifica por polling.
+        if (wt && wsol && wt.viaWs === true && wsol.viaWs === true && now() - lp < verifyMs) {
           const px = poolPriceFromVaults({ tokenAmountRaw: wt.amount, solAmountRaw: wsol.amount, tokenDecimals: m.tokenDecimals });
           breaker?.recordSuccess(now());
           return { ...px, source: "ws", rpcUsed: ws.label, tsMs: now(), wsSlot: Math.max(wt.slot ?? 0, wsol.slot ?? 0) || null };
         }
       }
-      const r = await call("getMultipleAccounts", [[m.tokenVault, m.solVault], B64_CONFIRMED]);
+      const r = await call("getMultipleAccounts", [[m.tokenVault, m.solVault], B64_CONFIRMED], priority);
       const [tv, sv] = r.result?.value ?? [];
       if (!tv || !sv) throw new Error("bóvedas del pool no disponibles");
       const tok = parseTokenAccount(tv.data?.[0]);
@@ -1194,16 +1290,17 @@ export function createPoolPriceReader({ rpc, breaker = null, now = Date.now, ws 
       const px = poolPriceFromVaults({ tokenAmountRaw: tok.amount, solAmountRaw: sol.amount, tokenDecimals: m.tokenDecimals });
       breaker?.recordSuccess(now());
       lastPoll.set(poolAddress, now());
-      if (ws?.configured) { ws.seed(m.tokenVault, tok.amount); ws.seed(m.solVault, sol.amount); }
+      const ctxSlot = Number(r.result?.context?.slot);
+      if (ws?.configured) { ws.seed(m.tokenVault, tok.amount, ctxSlot); ws.seed(m.solVault, sol.amount, ctxSlot); }
       return { ...px, source: r.fallback ? "fallback" : "poll", rpcUsed: r.rpcUsed, tsMs: now() };
     } catch (e) {
-      breaker?.recordFailure(now());
+      if (!e?.budgetExceeded) breaker?.recordFailure(now());
       throw e;
     }
   }
   /** Bóvedas a mantener suscritas por WS (las de las posiciones abiertas). */
   const retainPools = (pools) => { if (!ws?.configured) return; const keep = []; for (const p of pools) { const m = metaCache.get(p); if (m) keep.push(m.tokenVault, m.solVault); } ws.retain(keep); };
-  return { read, meta, prime: (poolAddress, m) => metaCache.set(poolAddress, m), cache: metaCache, retainPools };
+  return { read, meta, prime: (poolAddress, m) => metaCache.set(poolAddress, m), cache: metaCache, retainPools, wsVerifyMs: verifyMs };
 }
 
 /**
@@ -1234,7 +1331,9 @@ export function evaluateAntiRug(a, { acceleration = null, contract = a?.mint, ru
   if (!fin(a?.sameSlotAbsorbPct)) missing.push("sameSlotAbsorbPct");
   if (typeof a?.buyerCosignedCreate !== "boolean") missing.push("buyerCosignedCreate");
   if (typeof a?.migratorIsOfficial !== "boolean") missing.push("migratorIsOfficial");
-  if (a?.migratorIsOfficial === false && (!fin(a?.sameSlotSolIn) || !fin(a?.curveSweepPct))) missing.push("sameSlotSolIn|curveSweepPct");
+  if (a?.migratorIsOfficial === false && (!fin(a?.sameSlotSolIn) || (!fin(a?.curveSweepPct) && a?.creatorUnresolved !== true))) missing.push("sameSlotSolIn|curveSweepPct");
+  // Fail-closed (ronda 2): sin la tx create/CreateV2 verificada no hay tokenCreatorSigners ⇒ curveSweepPct y co-firma no verificables.
+  if (a?.creatorUnresolved === true) unverified.push(F.creatorUnresolved);
   if (!fin(a?.top1HolderPct)) missing.push("top1HolderPct");
   if (missing.length && !a?.rpcError) unverified.push(F.missing);
   const layer1Status = l1.length ? "BLOCKED" : "CLEAN";
@@ -1265,7 +1364,7 @@ export function emptyAntiRug(poolAddress = null, mint = null) {
   return {
     poolAddress, mint, poolCreateSig: null, poolCreateSlot: null, poolCreateTimeMs: null,
     migratorSigner: null, migratorIsOfficial: null, creatorSigners: [], curveSweepPct: null,
-    tokenCreatorSigners: [], tokenCreatorSource: null, tokenCreateSig: null, tokenCreateSlot: null, bondingCurve: null, poolCoinCreator: null,
+    tokenCreatorSigners: [], tokenCreatorSource: null, tokenCreateSig: null, tokenCreateSlot: null, tokenCreateResolvedVia: null, creatorUnresolved: null, bondingCurve: null, poolCoinCreator: null,
     creatorCurveTokens: null, totalSupply: null, curveSweepSource: null,
     sameSlotBuyers: [], sameSlotIgnoredBuyers: [], sameSlotAbsorbPct: null, sameSlotSolIn: null, buyerCosignedCreate: null, cosignedBy: [],
     poolTokens: null, poolSol: null, pctSupplyEnPool: null, realLiqUsd: null, dsLiqUsd: null, ratioDsReal: null,
@@ -1319,8 +1418,9 @@ export function findBondingCurveInMigration(tx, { mint, poolAddress }) {
 /**
  * Auditoría antiRug on-chain de un pool PumpSwap (fail-closed). Definiciones (documentadas en DEPLOY-RAILWAY-ORACLE.md):
  *  · creación del pool (= migración) = la transacción más antigua del lp_mint del pool (debe tocar el pool); creatorSigners = sus firmantes; migratorSigner = su pagador.
- *  · creación del TOKEN = tx create/CreateV2 de pump.fun del MINT: la firma más antigua de la bonding curve (getSignaturesForAddress(curve, before = migración);
- *    equivale a la firma más antigua del mint sin paginar decenas de miles de swaps posteriores). Sin bonding curve: la firma más antigua del mint.
+ *  · creación del TOKEN = tx create/CreateV2 de pump.fun del MINT: primero el índice de Helius getTransactionsForAddress(mint, sortOrder "asc");
+ *    sin índice, la firma más antigua de la bonding curve (paginando hasta el principio, máx. maxCurveSigPages) o del mint. La tx se verifica
+ *    (mint + pump.fun + Create/CreateV2). Sin create verificada ⇒ creatorUnresolved ⇒ CREATOR_UNRESOLVED ⇒ UNVERIFIED (fail-closed).
  *    tokenCreatorSigners = firmantes de esa tx (sin la llave del propio mint). poolCoinCreator = coin_creator del pool PumpSwap.
  *  · curveSweepPct = fichas netas que tokenCreatorSigners compraron a la bonding curve entre la creación del token y la migración ÷ suministro total del mint.
  *  · ventana = transacciones de getBlock en slot..slot+2 que tocan el pool (sin la creación).
@@ -1339,12 +1439,19 @@ export async function auditPumpSwapPool({ rpc, poolAddress, expectedMint = null,
   let meta = null;
   const deadline = () => { if (now() - t0 > rules.maxAuditLatencyMs) throw new Error("auditoría superó " + rules.maxAuditLatencyMs + " ms"); };
   const benign = (e) => e?.attempts?.length && e.attempts.every((x) => [-32007, -32009].includes(x.rpcCode));
-  const call = async (m, p) => {
+  const call = async (m, p, opts = {}) => {
     deadline();
     let r;
-    try { r = await rpc.call(m, p); }
-    catch (e) { if (!benign(e)) breaker?.recordFailure?.(now()); throw e; } // el RPC caído durante la auditoría también abre el breaker
+    try { r = await rpc.call(m, p, { priority: "normal", ...opts }); }
+    catch (e) { if (!benign(e) && !e?.budgetExceeded) breaker?.recordFailure?.(now()); throw e; } // el RPC caído durante la auditoría también abre el breaker
     breaker?.recordSuccess?.(now());
+    used.add(r.rpcUsed);
+    return r.result;
+  };
+  // Llamada opcional (índice de Helius, dato informativo): su fallo NO alimenta el breaker ni tumba la auditoría.
+  const softCall = async (m, p, opts = {}) => {
+    deadline();
+    const r = await rpc.call(m, p, { priority: "normal", ...opts });
     used.add(r.rpcUsed);
     return r.result;
   };
@@ -1397,57 +1504,104 @@ export async function auditPumpSwapPool({ rpc, poolAddress, expectedMint = null,
     const initialTokens = balDelta(tx.meta, ckeys, meta.tokenVault);
     if (!(initialTokens > 0)) throw new Error("no se pudo leer el depósito inicial de fichas en la creación");
 
-    // Creación del TOKEN (create/CreateV2 de pump.fun) → tokenCreatorSigners.
+    // Creación del TOKEN (create/CreateV2 de pump.fun) → tokenCreatorSigners. Resolución robusta (ronda 2 de Brian):
+    //  1) índice de Helius getTransactionsForAddress(mint, sortOrder "asc", limit 1, solo exitosas): 1 llamada aunque la curva tenga
+    //     decenas de miles de operaciones; 2) si no hay índice, paginar la bonding curve (o el mint) hasta el principio.
+    //  La tx candidata se VERIFICA (toca el mint, participa pump.fun e instrucción Create/CreateV2). Sin create verificada ⇒
+    //  CREATOR_UNRESOLVED ⇒ layer2Status UNVERIFIED (fail-closed). BondingCurve.creator ya NO sustituye al firmante real.
     const bc = findBondingCurveInMigration(tx, { mint: meta.mint, poolAddress });
     a.bondingCurve = bc?.curve ?? null;
-    let tokenCreate = null, historyTooLong = false;
-    {
+    const createIxOf = (t) => ((t?.meta?.logMessages || []).map((l) => /Instruction: (CreateV2|Create)\b/.exec(l)?.[1]).find(Boolean)) ?? null;
+    const isVerifiedCreate = (t) => {
+      if (!t || t.meta?.err) return false;
+      const ks = keyList(t).map((k) => k.pubkey);
+      return ks.includes(meta.mint) && ks.includes(PUMPFUN_PROGRAM_ID) && Boolean(createIxOf(t));
+    };
+    let tokenCreate = null, ctx = null, cKeys = [];
+    const attemptsLog = [];
+    if (rpc?.primaryIsHelius === true) {
+      try {
+        const idx = await softCall("getTransactionsForAddress", [meta.mint, { transactionDetails: "signatures", sortOrder: "asc", limit: 1, filters: { status: "succeeded" } }], { primaryOnly: true });
+        const first = idx?.data?.[0];
+        if (first?.signature) {
+          const t = first.signature === a.poolCreateSig ? tx : await call("getTransaction", [first.signature, TX]);
+          if (isVerifiedCreate(t)) { tokenCreate = { signature: first.signature, slot: first.slot }; ctx = t; a.tokenCreateResolvedVia = "helius_getTransactionsForAddress_asc"; }
+          else attemptsLog.push("helius_index_first_tx_not_create");
+        } else attemptsLog.push("helius_index_empty");
+      } catch (e) {
+        if (e?.budgetExceeded) throw e;
+        attemptsLog.push("helius_index_unavailable");
+      }
+    }
+    if (!tokenCreate) {
       const addr = bc ? bc.curve : meta.mint;
       const pages = bc ? rules.maxCurveSigPages : rules.maxMintSigPages;
-      let bef = bc ? a.poolCreateSig : undefined;
+      let bef = bc ? a.poolCreateSig : undefined, oldestSig = null, reachedStart = false;
       for (let page = 0; page < pages; page++) {
         const sigs = await call("getSignaturesForAddress", [addr, { limit: 1000, commitment: "confirmed", ...(bef ? { before: bef } : {}) }]);
-        if (!Array.isArray(sigs) || sigs.length === 0) break;
-        tokenCreate = sigs[sigs.length - 1];
-        if (sigs.length < 1000) { bef = null; break; }
-        bef = tokenCreate.signature;
-        if (page === pages - 1) {
-          if (!bc) throw new Error("historial del mint > " + pages * 1000 + " firmas");
-          historyTooLong = true; tokenCreate = null; // curva muy operada: el creador sale de la propia cuenta de la bonding curve
-        }
+        if (!Array.isArray(sigs) || sigs.length === 0) { reachedStart = true; break; }
+        oldestSig = sigs[sigs.length - 1];
+        if (sigs.length < 1000) { reachedStart = true; break; }
+        bef = oldestSig.signature;
       }
-      if (!tokenCreate && bc && !historyTooLong) tokenCreate = { signature: a.poolCreateSig, slot: a.poolCreateSlot }; // la curva solo aparece en la migración
+      if (!reachedStart) attemptsLog.push((bc ? "curve" : "mint") + "_history_gt_" + pages * 1000 + "_sigs");
+      else if (!oldestSig && bc) { tokenCreate = { signature: a.poolCreateSig, slot: a.poolCreateSlot }; ctx = tx; a.tokenCreateResolvedVia = "migration_tx"; } // la curva solo aparece en la migración
+      else if (oldestSig) {
+        const t = oldestSig.signature === a.poolCreateSig ? tx : await call("getTransaction", [oldestSig.signature, TX]);
+        if (isVerifiedCreate(t) || (bc && oldestSig.signature === a.poolCreateSig)) { tokenCreate = oldestSig; ctx = t; a.tokenCreateResolvedVia = (bc ? "curve" : "mint") + "_signatures_paginated"; }
+        else attemptsLog.push("oldest_" + (bc ? "curve" : "mint") + "_tx_not_create");
+      }
     }
-    let ctx = null, cKeys = [];
-    if (tokenCreate) {
-      ctx = tokenCreate.signature === a.poolCreateSig ? tx : await call("getTransaction", [tokenCreate.signature, TX]);
+    if (tokenCreate && ctx) {
       const cks = keyList(ctx);
       cKeys = cks.map((k) => k.pubkey);
-      if (!cKeys.includes(meta.mint)) throw new Error("la transacción create no toca el mint");
       a.tokenCreateSig = tokenCreate.signature;
       a.tokenCreateSlot = Number(ctx.slot ?? tokenCreate.slot);
-      a.tokenCreateIx = ((ctx.meta?.logMessages || []).map((l) => /Instruction: (CreateV2|Create)\b/.exec(l)?.[1]).find(Boolean)) ?? null;
+      a.tokenCreateIx = createIxOf(ctx);
       a.tokenCreatorSigners = cks.filter((k) => k.signer && k.pubkey !== meta.mint).map((k) => k.pubkey);
       a.tokenCreatorSource = "create_tx_signers";
+      a.creatorUnresolved = false;
     } else {
-      // > maxCurveSigPages × 1000 operaciones en la curva: BondingCurve.creator (offset 49) de la cuenta de pump.fun.
-      const cv = (await call("getMultipleAccounts", [[bc.curve], B64_CONFIRMED]))?.value?.[0];
-      const creator = cv && cv.owner === PUMPFUN_PROGRAM_ID ? parseBondingCurveCreator(cv.data?.[0]) : null;
-      if (!creator) throw new Error("historial de la bonding curve > " + rules.maxCurveSigPages * 1000 + " firmas y su cuenta no trae creator");
-      a.tokenCreatorSigners = [creator];
-      a.tokenCreatorSource = "bonding_curve_account_creator";
+      ctx = null;
+      a.creatorUnresolved = true;
+      a.tokenCreatorSigners = [];
+      a.tokenCreatorSource = "unresolved";
+      a.tokenCreateResolveAttempts = attemptsLog;
+      // Solo informativo (NO se usa como firmante): creator de la cuenta de la bonding curve.
+      if (bc) {
+        try {
+          const cv = (await softCall("getMultipleAccounts", [[bc.curve], B64_CONFIRMED]))?.value?.[0];
+          a.bondingCurveAccountCreator = cv && cv.owner === PUMPFUN_PROGRAM_ID ? parseBondingCurveCreator(cv.data?.[0]) : null;
+        } catch (e) { if (e?.budgetExceeded) throw e; a.bondingCurveAccountCreator = null; }
+      }
     }
     const tokenCreators = new Set(a.tokenCreatorSigners);
 
     // curveSweepPct: fichas netas que tokenCreatorSigners compraron a la bonding curve entre creación y migración ÷ suministro total.
     const sweepTask = (async () => {
-    if (bc && tokenCreators.size) {
+    if (a.creatorUnresolved) {
+      a.creatorCurveTokens = null;
+      a.curveSweepSource = "creator_unresolved";
+    } else if (bc && tokenCreators.size) {
       const accounts = new Set();
       if (ctx) for (const e of mintDeltasByOwner(ctx.meta, cKeys, meta.mint).accounts) if (tokenCreators.has(e.owner) && e.account) accounts.add(e.account);
       const owned = await Promise.all([...tokenCreators].map((o) => call("getTokenAccountsByOwner", [o, { mint: meta.mint }, { encoding: "jsonParsed", commitment: "confirmed" }])));
       for (const r of owned) for (const v of r?.value ?? []) if (v?.pubkey) accounts.add(v.pubkey);
       const sigSet = new Map();
+      const indexedTxs = [];
+      // Índice de Helius: las tx completas de cada cuenta del creador en [creación, migración] en 1 llamada (en vez de 1 getTransaction por tx).
+      const legacyAccounts = [];
       await Promise.all([...accounts].map(async (acct) => {
+        if (rpc?.primaryIsHelius === true && a.tokenCreateSlot !== null) {
+          try {
+            const r = await softCall("getTransactionsForAddress", [acct, { transactionDetails: "full", sortOrder: "asc", limit: 100, encoding: "jsonParsed", maxSupportedTransactionVersion: 1, commitment: "confirmed", filters: { slot: { gte: a.tokenCreateSlot, lte: a.poolCreateSlot }, status: "succeeded" } }], { primaryOnly: true });
+            const data = Array.isArray(r?.data) ? r.data : null;
+            if (data && data.length < 100) { indexedTxs.push(...data); return; }
+          } catch (e) { if (e?.budgetExceeded) throw e; }
+        }
+        legacyAccounts.push(acct);
+      }));
+      await Promise.all(legacyAccounts.map(async (acct) => {
         let bef2;
         for (let page = 0; page < 3; page++) {
           const sigs = await call("getSignaturesForAddress", [acct, { limit: 1000, commitment: "confirmed", ...(a.tokenCreateSig ? { until: a.tokenCreateSig } : {}), ...(bef2 ? { before: bef2 } : {}) }]);
@@ -1458,9 +1612,12 @@ export async function auditPumpSwapPool({ rpc, poolAddress, expectedMint = null,
           bef2 = sigs[sigs.length - 1].signature;
         }
       }));
-      if (sigSet.size > rules.maxCreatorTxs) throw new Error("demasiadas transacciones del creador antes de la migración (" + sigSet.size + ")");
-      const txs = ctx ? [ctx] : [];
-      const list = [...sigSet.keys()].filter((sg) => sg !== a.poolCreateSig);
+      const nCreatorTxs = sigSet.size + new Set(indexedTxs.map((t) => t?.transaction?.signatures?.[0])).size;
+      if (nCreatorTxs > rules.maxCreatorTxs) throw new Error("demasiadas transacciones del creador antes de la migración (" + nCreatorTxs + ")");
+      a.creatorTxsSource = indexedTxs.length && !legacyAccounts.length ? "helius_getTransactionsForAddress_full" : legacyAccounts.length && !indexedTxs.length ? "signatures_plus_getTransaction" : "mixed";
+      const txs = ctx ? [ctx, ...indexedTxs] : [...indexedTxs];
+      const haveSig = new Set(txs.map((t) => t?.transaction?.signatures?.[0]).filter(Boolean));
+      const list = [...sigSet.keys()].filter((sg) => sg !== a.poolCreateSig && !haveSig.has(sg));
       for (let i = 0; i < list.length; i += 5) txs.push(...(await Promise.all(list.slice(i, i + 5).map((sg) => call("getTransaction", [sg, TX])))));
       let net = 0;
       const seen = new Set();
@@ -1478,7 +1635,7 @@ export async function auditPumpSwapPool({ rpc, poolAddress, expectedMint = null,
       a.creatorCurveTokens = 0;
       a.curveSweepSource = bc ? "no_token_creators" : "no_bonding_curve_in_migration";
     }
-    a.curveSweepPct = supplyUi > 0 ? round(Math.min(1, a.creatorCurveTokens / supplyUi), 6) : null;
+    a.curveSweepPct = a.creatorUnresolved ? null : supplyUi > 0 ? round(Math.min(1, a.creatorCurveTokens / supplyUi), 6) : null;
     })();
     const blocksTask = Promise.all(Array.from({ length: rules.sameSlotWindow + 1 }, (_, i) => a.poolCreateSlot + i).map(async (s) => {
       try {
@@ -1493,7 +1650,8 @@ export async function auditPumpSwapPool({ rpc, poolAddress, expectedMint = null,
 
     // Ventana slot..slot+2 (getBlock, detalle "accounts").
     const buyers = new Map();
-    const creators = new Set([...tokenCreators, ...(a.poolCoinCreator ? [a.poolCoinCreator] : [])]);
+    // Con el creador sin resolver se compara también contra BondingCurve.creator: un match es evidencia real (bloquea); su ausencia NO limpia.
+    const creators = new Set([...tokenCreators, ...(a.poolCoinCreator ? [a.poolCoinCreator] : []), ...(a.creatorUnresolved && a.bondingCurveAccountCreator ? [a.bondingCurveAccountCreator] : [])]);
     const ignored = new Set(ignoredBuyers);
     const cosignedBy = new Set();
     let absorbed = 0, solIn = 0;
@@ -1542,6 +1700,57 @@ export async function auditPumpSwapPool({ rpc, poolAddress, expectedMint = null,
   a.layer2Status = evaluation.layer2Status;
   a.flags = evaluation.flags;
   return { antiRug: a, evaluation, meta };
+}
+
+// ───────────────────────────── Puerta de entrada on-chain (ronda 2: prefiltro de liquidez y ventana nocturna en sombra) ─────────────────────────────
+export const NIGHT_WINDOW_REASON = "NIGHT_WINDOW";
+export const NO_BUY_WINDOW_REASON = "NO_BUY_WINDOW_18_TO_06_BOGOTA";
+export const RPC_BUDGET_REASON = "RPC_BUDGET_DEFERRED";
+/**
+ * Antes de la auditoría antiRug: qué razones de evaluateEntry NO descartan al candidato.
+ *  · LIQUIDITY_BELOW_100K_REAL calculada con el prefiltro de DexScreener (no on-chain) ⇒ se audita igual y decide realLiqUsd on-chain.
+ *  · NO_BUY_WINDOW (18:00–06:00 COT) ⇒ se audita igual; si queda limpio se abre como compra SOMBRA "NIGHT_WINDOW" (fuera del P&L).
+ * Cualquier otra razón ⇒ rechazo inmediato (con seguimiento en rejects.jsonl).
+ */
+export function prefilterGate(ev) {
+  const reasons = ev?.reasons ?? [];
+  const liqSource = ev?.metrics?.executionControl?.realLiqSource ?? null;
+  const deferrable = (r) => r === NO_BUY_WINDOW_REASON || (r === LIQUIDITY_REASON && liqSource !== "onchain_pool");
+  const hard = reasons.filter((r) => !deferrable(r));
+  const nightWindow = reasons.includes(NO_BUY_WINDOW_REASON);
+  const liquidityPrefilterFailed = reasons.includes(LIQUIDITY_REASON) && liqSource !== "onchain_pool";
+  if (hard.length) return { audit: false, rejectReasons: reasons, nightWindow, liquidityPrefilterFailed };
+  return { audit: true, rejectReasons: [], nightWindow, liquidityPrefilterFailed };
+}
+/**
+ * Después de la auditoría: decisión pura.
+ *  retry        = antiRug UNVERIFIED (fail-closed, reintentable)
+ *  block_shadow = antiRug BLOCKED ⇒ rechazo + compra sombra con sus flags (también de noche)
+ *  reject       = liquidez real on-chain < piso ⇒ rechazo en rejects.jsonl con seguimiento +15m/+24h
+ *  night_shadow = limpio pero en la ventana nocturna ⇒ compra SOMBRA shadow:true reason "NIGHT_WINDOW"
+ *  buy          = limpio, liquidez real OK y de día ⇒ compra en papel normal
+ */
+export function decideAfterAudit({ gate, evaluation, antiRug, entrySizeUsd = RULES.entrySizeUsd, rules = RULES }) {
+  if (!evaluation?.allowBuy) {
+    if (evaluation?.retryable) return { action: "retry", reasons: [REJECT_REASONS.unverified], flags: antiRug?.flags ?? [] };
+    return { action: "block_shadow", reasons: [REJECT_REASONS.blocked, ...(gate?.nightWindow ? [NO_BUY_WINDOW_REASON] : [])], flags: evaluation?.blockingFlags ?? [], shadowReason: "ANTIRUG_BLOCKED" };
+  }
+  const liq = checkLiquidity(antiRug?.realLiqUsd, entrySizeUsd, rules);
+  if (!liq.ok) return { action: "reject", reasons: [liq.reason, ...(gate?.nightWindow ? [NO_BUY_WINDOW_REASON] : [])], flags: [], liq, retryable: antiRug?.realLiqUsd == null };
+  if (gate?.nightWindow) return { action: "night_shadow", reasons: [NO_BUY_WINDOW_REASON], flags: [NIGHT_WINDOW_REASON], liq, shadowReason: NIGHT_WINDOW_REASON };
+  return { action: "buy", reasons: [], flags: antiRug?.flags ?? [], liq };
+}
+/** Compra sombra (fuera del libro / P&L principal) con el mismo seguimiento que una real (ticks, WS, stop −8 % on-chain, salida). */
+export function buildShadowTrade(cand, ev, { price, poolSol = null, priceUsd = null, flags = [], reason, antiRug = null, nowMs = Date.now(), sizeUsd = RULES.entrySizeUsd, rules = RULES } = {}) {
+  const sh = createTrade(cand, ev, { nowMs, sizeUsd, rules });
+  sh.id = "shadow-" + sh.id;
+  sh.shadow = true;
+  sh.reason = reason;
+  sh.shadowReason = reason;
+  sh.flags = flags;
+  sh.antiRug = antiRug;
+  applyPoolEntryPrice(sh, { price, poolSol, nowMs, priceUsd });
+  return sh;
 }
 
 /** Auditor con caché por poolAddress (solo resultados verificados; UNVERIFIED se reintenta en el siguiente ciclo). */
@@ -1722,7 +1931,9 @@ export function createVaultWsClient({ url, WebSocketImpl = globalThis.WebSocket,
         const v = m.params?.result?.value;
         if (!s || !v?.data?.[0]) return;
         try {
-          s.amount = parseTokenAccount(v.data[0]).amount; s.slot = m.params.result.context?.slot ?? null; s.updatedMs = now(); s.viaWs = true;
+          const nslot = m.params.result.context?.slot ?? null;
+          if (nslot !== null && s.slot !== null && nslot < s.slot && !s.viaWs) return; // notificación más vieja que el polling
+          s.amount = parseTokenAccount(v.data[0]).amount; s.slot = nslot; s.updatedMs = now(); s.viaWs = true;
           st.notifications++;
         } catch (e) { st.lastError = redact(e?.message || e); }
       }
@@ -1731,7 +1942,7 @@ export function createVaultWsClient({ url, WebSocketImpl = globalThis.WebSocket,
     ws.onclose = () => {
       const was = st.connected;
       st.connected = false; st.closes++;
-      for (const s of subs.values()) { s.subId = null; }
+      for (const s of subs.values()) { s.subId = null; s.viaWs = false; }
       bySubId.clear(); pending.clear();
       if (was) log?.warn?.("WS desconectado (" + wsLabel + "): el polling cada 2 s sigue como respaldo; reconexión en " + reconnectMs + " ms");
       schedule();
@@ -1747,8 +1958,16 @@ export function createVaultWsClient({ url, WebSocketImpl = globalThis.WebSocket,
       for (const a of accounts) if (!subs.has(a)) { subs.set(a, { reqId: null, subId: null, amount: null, slot: null, updatedMs: null, viaWs: false }); sendSub(a); }
       if (!ws && !timer) connect();
     },
-    /** Semilla desde el polling (no cuenta como lectura WS hasta que la suscripción está confirmada). */
-    seed(account, amount) { const s = subs.get(account); if (s && (s.amount === null || !s.viaWs)) { s.amount = amount; s.updatedMs = now(); } },
+    /**
+     * Semilla desde el polling HTTP: NUNCA cuenta como lectura WS (viaWs=false). Si el polling es igual o más nuevo (slot) que la
+     * última notificación, la reemplaza; una notificación posterior vuelve a marcar viaWs=true.
+     */
+    seed(account, amount, slot = null) {
+      const s = subs.get(account);
+      if (!s) return;
+      const sl = Number.isFinite(Number(slot)) && Number(slot) > 0 ? Number(slot) : null;
+      if (s.amount === null || !s.viaWs || (sl !== null && (s.slot === null || sl >= s.slot))) { s.amount = amount; s.updatedMs = now(); s.viaWs = false; if (sl !== null) s.slot = sl; }
+    },
     /** Valor vivo: socket conectado + suscripción confirmada + saldo conocido. */
     get(account) { const s = subs.get(account); return st.connected && s && s.subId !== null && s.amount !== null ? { amount: s.amount, slot: s.slot, updatedMs: s.updatedMs, viaWs: s.viaWs } : null; },
     /** Se queda solo con estas cuentas (accountUnsubscribe del resto). */
@@ -2370,13 +2589,13 @@ async function runWorker() {
   const telegram = createTelegramNotifier({ ...cfg.telegram, log });
   // Capa on-chain (Brian): RPC con respaldo, circuit breaker, precio del pool, antiRug fail-closed, rechazados + sombra.
   const rpcCfg = cfg.rpc;
-  const rpc = createSolanaRpc({ endpoints: rpcCfg.endpoints, timeoutMs: rpcCfg.timeoutMs, heavyTimeoutMs: rpcCfg.heavyTimeoutMs, secrets: rpcCfg.secrets });
+  const rpc = createSolanaRpc({ endpoints: rpcCfg.endpoints, timeoutMs: rpcCfg.timeoutMs, heavyTimeoutMs: rpcCfg.heavyTimeoutMs, secrets: rpcCfg.secrets, ...rpcCfg.budget });
   const breaker = createRpcCircuitBreaker({ failThreshold: cfg.cbFailThreshold, staleMs: cfg.cbStaleMs, recoveryMs: cfg.cbRecoveryMs });
   // WebSocket nativo (Node 22) a las bóvedas de las posiciones abiertas; el polling cada 2 s queda como respaldo.
   const wsClient = rpcCfg.wsUrl && typeof globalThis.WebSocket === "function" && !cfg.offline
     ? createVaultWsClient({ url: rpcCfg.wsUrl, log, label: rpcCfg.wsLabel, redact: rpc.redact })
     : null;
-  const poolReader = createPoolPriceReader({ rpc, breaker, ws: wsClient });
+  const poolReader = createPoolPriceReader({ rpc, breaker, ws: wsClient, wsVerifyMs: rpcCfg.wsReverifyMs });
   // Los fallos del RPC durante la auditoría antiRug también alimentan el circuit breaker.
   const auditor = createAntiRugAuditor({ rpc, officialMigrators: cfg.officialMigrators, ignoredBuyers: cfg.ignoredBuyers, breaker });
   try { ensureDataFiles([cfg.rejectsFile, cfg.ticksFile]); } catch (e) { log.error("No se pudieron crear rejects.jsonl / ticks.jsonl: " + e.message); }
@@ -2475,6 +2694,9 @@ async function runWorker() {
         lastRpcUsed: rpc.stats.lastRpcUsed,
         lastLatencyMs: rpc.stats.lastLatencyMs,
         lastError: rpc.stats.lastError,
+        wsReverifyMs: poolReader.wsVerifyMs,
+        ...rpc.budget(),
+        shadowReadsDeferred: state.shadowReadsDeferred || 0,
       },
       antiRug: { failClosed: true, officialMigrators: cfg.officialMigrators, cachedPools: auditor.cache.size },
       stopLoss: { priceSource: "pumpswap_pool_getMultipleAccounts_confirmed", pollMs: cfg.exitPollMs, stopPct: -8, blindExitMs: cfg.blindExitMs },
@@ -2555,7 +2777,8 @@ async function runWorker() {
       cand.alertPrice = alert.alertPrice;
       cand.alertTimeMs = alert.alertTimeMs;
       const ev = evaluateEntry(cand, { nowMs: Date.now(), trades: book.trades, entrySizeUsd: cfg.entrySizeUsd, rules });
-      if (!ev.pass) {
+      const gate = prefilterGate(ev);
+      if (!gate.audit) {
         for (const r of ev.reasons) stats.rejected[r] = (stats.rejected[r] || 0) + 1;
         recordReject(cand, ev.reasons, { metrics: ev.metrics });
         const sig = ev.reasons.join(",");
@@ -2565,7 +2788,7 @@ async function runWorker() {
         }
         continue;
       }
-      if (cfg.maxOpen > 0 && openTrades().length >= cfg.maxOpen) {
+      if (!gate.nightWindow && cfg.maxOpen > 0 && openTrades().length >= cfg.maxOpen) {
         stats.rejected.MAX_OPEN_REACHED = (stats.rejected.MAX_OPEN_REACHED || 0) + 1;
         recordReject(cand, ["MAX_OPEN_REACHED"], { metrics: ev.metrics });
         continue;
@@ -2577,44 +2800,57 @@ async function runWorker() {
         recordReject(cand, [REJECT_REASONS.rpcDegraded], { retryable: true, metrics: ev.metrics, extra: { circuitBreaker: cbSnap } });
         continue; // la alerta se conserva: reintenta en el siguiente ciclo
       }
+      // Presupuesto RPC: una auditoría cuesta ~12-18 llamadas; sin cupo se difiere (la alerta se conserva).
+      if (typeof rpc.canSpend === "function" && !rpc.canSpend("normal", 18) && !auditor.cache.has(cand.poolAddress)) {
+        stats.rejected[RPC_BUDGET_REASON] = (stats.rejected[RPC_BUDGET_REASON] || 0) + 1;
+        recordReject(cand, [RPC_BUDGET_REASON], { retryable: true, metrics: ev.metrics, extra: { rpcBudget: rpc.budget() } });
+        continue;
+      }
+      if (gate.liquidityPrefilterFailed) log.info("PREFILTRO DexScreener: liquidez baja en " + cand.symbol + " (" + cand.contract + ") pero se audita on-chain igual (decide realLiqUsd del pool)");
       const audit = await auditor.audit(cand, { acceleration: ev.metrics.acceleration });
       const ar = audit.antiRug;
       const arEval = audit.evaluation;
-      if (!arEval.allowBuy) {
-        if (arEval.retryable) {
-          stats.rejected[REJECT_REASONS.unverified] = (stats.rejected[REJECT_REASONS.unverified] || 0) + 1;
-          if (lastReasons.get(akey) !== REJECT_REASONS.unverified) {
-            lastReasons.set(akey, REJECT_REASONS.unverified);
-            log.warn("ANTIRUG UNVERIFIED " + cand.symbol + " (" + cand.contract + "): NO compra (fail-closed), se reintenta · " + (ar.rpcError || ar.flags.join(",")) + " · latencia " + ar.auditLatencyMs + " ms");
-          }
-          recordReject(cand, [REJECT_REASONS.unverified], { flags: ar.flags, retryable: true, antiRug: ar, metrics: ev.metrics });
-          continue;
+      const decision = decideAfterAudit({ gate, evaluation: arEval, antiRug: ar, entrySizeUsd: cfg.entrySizeUsd, rules });
+      const openShadow = (flags, reason) => {
+        if (store.hasShadowForPool(cand.poolAddress) || !audit.meta || !isPosNum(audit.meta.price)) return null;
+        const sh = buildShadowTrade(cand, ev, { price: audit.meta.price, poolSol: ar.poolSol, priceUsd: cand.priceUsd, flags, reason, antiRug: ar, nowMs: Date.now(), sizeUsd: cfg.entrySizeUsd, rules });
+        poolReader.prime(cand.poolAddress, audit.meta);
+        store.addShadow(sh);
+        log.info("COMPRA SOMBRA [" + reason + "] " + sh.symbol + " (" + sh.contract + ") a " + sh.entryPrice + " SOL/ficha · banderas " + sh.flags.join(",") + " (fuera del P&L principal)");
+        return sh;
+      };
+      if (decision.action === "retry") {
+        stats.rejected[REJECT_REASONS.unverified] = (stats.rejected[REJECT_REASONS.unverified] || 0) + 1;
+        if (lastReasons.get(akey) !== REJECT_REASONS.unverified) {
+          lastReasons.set(akey, REJECT_REASONS.unverified);
+          log.warn("ANTIRUG UNVERIFIED " + cand.symbol + " (" + cand.contract + "): NO compra (fail-closed), se reintenta · " + (ar.rpcError || ar.flags.join(",")) + " · latencia " + ar.auditLatencyMs + " ms");
         }
-        stats.rejected[REJECT_REASONS.blocked] = (stats.rejected[REJECT_REASONS.blocked] || 0) + 1;
-        recordReject(cand, [REJECT_REASONS.blocked], { flags: arEval.blockingFlags, antiRug: ar, metrics: ev.metrics });
-        log.info("ANTIRUG BLOCKED " + cand.symbol + " (" + cand.contract + ") pool " + cand.poolAddress + ": " + arEval.blockingFlags.join(","));
-        alerts.delete(akey);
-        if (!store.hasShadowForPool(cand.poolAddress) && audit.meta && isPosNum(audit.meta.price)) {
-          const sh = createTrade(cand, ev, { nowMs: Date.now(), sizeUsd: cfg.entrySizeUsd, rules });
-          sh.id = "shadow-" + sh.id;
-          sh.shadow = true;
-          sh.flags = arEval.blockingFlags;
-          sh.antiRug = ar;
-          applyPoolEntryPrice(sh, { price: audit.meta.price, poolSol: ar.poolSol, nowMs: Date.now(), priceUsd: cand.priceUsd });
-          poolReader.prime(cand.poolAddress, audit.meta);
-          store.addShadow(sh);
-          log.info("COMPRA SOMBRA " + sh.symbol + " (" + sh.contract + ") a " + sh.entryPrice + " SOL/ficha · banderas " + sh.flags.join(",") + " (fuera del P&L principal)");
-        }
+        recordReject(cand, [REJECT_REASONS.unverified], { flags: ar.flags, retryable: true, antiRug: ar, metrics: ev.metrics });
         continue;
       }
-      // Piso de liquidez $100k sobre la liquidez REAL on-chain: realLiqUsd = poolSol (bóveda) × 2 × SOL/USD.
-      const liqReal = checkLiquidity(ar.realLiqUsd, cfg.entrySizeUsd, rules);
-      if (!liqReal.ok) {
+      if (decision.action === "block_shadow") {
+        stats.rejected[REJECT_REASONS.blocked] = (stats.rejected[REJECT_REASONS.blocked] || 0) + 1;
+        recordReject(cand, decision.reasons, { flags: decision.flags, antiRug: ar, metrics: ev.metrics });
+        log.info("ANTIRUG BLOCKED " + cand.symbol + " (" + cand.contract + ") pool " + cand.poolAddress + ": " + decision.flags.join(",") + (gate.nightWindow ? " (ventana nocturna)" : ""));
+        alerts.delete(akey);
+        openShadow(decision.flags, decision.shadowReason);
+        continue;
+      }
+      if (decision.action === "reject") {
+        const liqReal = decision.liq;
         stats.rejected[liqReal.reason] = (stats.rejected[liqReal.reason] || 0) + 1;
-        recordReject(cand, [liqReal.reason], { retryable: ar.realLiqUsd == null, antiRug: ar, metrics: ev.metrics, extra: { realLiqUsd: ar.realLiqUsd, poolSol: ar.poolSol, minLiquidityUsd: liqReal.minLiquidityUsd } });
+        recordReject(cand, decision.reasons, { retryable: decision.retryable, antiRug: ar, metrics: ev.metrics, extra: { realLiqUsd: ar.realLiqUsd, poolSol: ar.poolSol, minLiquidityUsd: liqReal.minLiquidityUsd, dsLiqUsd: ar.dsLiqUsd, prefilterDexScreenerFailed: gate.liquidityPrefilterFailed } });
         if (lastReasons.get(akey) !== liqReal.reason) { lastReasons.set(akey, liqReal.reason); log.info("RECHAZADO " + cand.symbol + " (" + cand.contract + "): " + liqReal.reason + " · realLiqUsd " + ar.realLiqUsd + " (poolSol " + ar.poolSol + ") < $" + liqReal.minLiquidityUsd); }
         continue;
       }
+      if (decision.action === "night_shadow") {
+        stats.rejected[NO_BUY_WINDOW_REASON] = (stats.rejected[NO_BUY_WINDOW_REASON] || 0) + 1;
+        recordReject(cand, decision.reasons, { flags: decision.flags, antiRug: ar, metrics: ev.metrics, extra: { realLiqUsd: ar.realLiqUsd, shadowReason: NIGHT_WINDOW_REASON } });
+        alerts.delete(akey);
+        openShadow(decision.flags, NIGHT_WINDOW_REASON);
+        continue;
+      }
+      const liqReal = decision.liq;
       const trade = createTrade(cand, ev, { nowMs: Date.now(), sizeUsd: cfg.entrySizeUsd, rules, onchain: null });
       trade.executionControl = { ...trade.executionControl, realLiqUsd: ar.realLiqUsd, realLiqSource: "onchain_pool", poolSol: ar.poolSol, passed: true };
       trade.antiRug = ar;
@@ -2641,17 +2877,19 @@ async function runWorker() {
     const all = [...open, ...shadows];
     if (all.length === 0) {
       // Sonda de salud del RPC (getSlot) para que el circuit breaker refleje el estado real aunque no haya posiciones.
-      try { await rpc.call("getSlot", [{ commitment: "confirmed" }]); breaker.recordSuccess(Date.now()); } catch { breaker.recordFailure(Date.now()); }
+      try { await rpc.call("getSlot", [{ commitment: "confirmed" }], { priority: "normal" }); breaker.recordSuccess(Date.now()); } catch (e) { if (!e?.budgetExceeded) breaker.recordFailure(Date.now()); }
     }
     await Promise.all(all.map(async (trade) => {
       if (inFlight.has(trade.id)) return;
+      // Presupuesto RPC: el seguimiento de sombras (prioridad low) se difiere sin cupo; las posiciones en papel (high) nunca.
+      if (trade.shadow && typeof rpc.canSpend === "function" && !rpc.canSpend("low")) { state.shadowReadsDeferred = (state.shadowReadsDeferred || 0) + 1; return; }
       inFlight.add(trade.id);
       try {
         const { events } = await evaluateExit(trade, {
           nowMs: Date.now(),
           fetchDirectPoolPrice: async (t) => {
             try {
-              const r = await poolReader.read(t.poolAddress);
+              const r = await poolReader.read(t.poolAddress, { priority: t.shadow ? "low" : "high" });
               writeTick(buildTick(t, r, { tsMs: r.tsMs }));
               return r;
             } catch (e) {
@@ -2906,7 +3144,7 @@ async function runReplayPool(args) {
   const mint = mi >= 0 && args[mi + 1] ? args[mi + 1] : null;
   if (!pool) { console.error("Uso: node kairo.js --replay-pool <poolAddress> [--mint <mint>]"); process.exitCode = 1; return; }
   const cfg = getConfig();
-  const rpc = createSolanaRpc({ endpoints: cfg.rpc.endpoints, timeoutMs: cfg.rpc.timeoutMs, heavyTimeoutMs: cfg.rpc.heavyTimeoutMs, secrets: cfg.rpc.secrets });
+  const rpc = createSolanaRpc({ endpoints: cfg.rpc.endpoints, timeoutMs: cfg.rpc.timeoutMs, heavyTimeoutMs: cfg.rpc.heavyTimeoutMs, secrets: cfg.rpc.secrets, ...cfg.rpc.budget });
   // DexScreener solo aporta dsLiqUsd y SOL/USD (para realLiqUsd); si falla, esos campos quedan en null.
   let candidate = null;
   let dexscreener = "not_fetched";
@@ -2922,7 +3160,8 @@ async function runReplayPool(args) {
     antiRug: res.antiRug,
     evaluation: res.evaluation,
     poolPriceSolPerToken: res.meta?.price ?? null,
-    rpcStats: { calls: rpc.stats.calls, ok: rpc.stats.ok, failures: rpc.stats.failures, fallbackUsed: rpc.stats.fallbackUsed },
+    rpcStats: { calls: rpc.stats.calls, ok: rpc.stats.ok, failures: rpc.stats.failures, fallbackUsed: rpc.stats.fallbackUsed, rateLimit429Count: rpc.stats.rateLimit429Count, budget: rpc.budget() },
+    creator: { tokenCreateSig: res.antiRug.tokenCreateSig, tokenCreateIx: res.antiRug.tokenCreateIx ?? null, tokenCreatorSigners: res.antiRug.tokenCreatorSigners, resolvedVia: res.antiRug.tokenCreateResolvedVia, creatorUnresolved: res.antiRug.creatorUnresolved, buyerCosignedCreate: res.antiRug.buyerCosignedCreate },
   };
   console.log(rpc.redact(JSON.stringify(out, null, 2)));
 }

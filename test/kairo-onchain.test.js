@@ -14,6 +14,7 @@ import {
   createTrade, evaluateEntry, evaluateExit, EXIT_REASONS, getConfig, rulesFromEnv, isNoBuyWindow,
   PUMPFUN_PROGRAM_ID, DEFAULT_IGNORED_BUYERS, createTickLog, computeTickHealth, createTickStallAlerter, createVaultWsClient,
   checkLiquidity, parseBondingCurveCreator, findBondingCurveInMigration, saveBook, emptyBook,
+  clampWsReverifyMs, WS_REVERIFY_MAX_MS, prefilterGate, decideAfterAudit, buildShadowTrade, NIGHT_WINDOW_REASON,
 } from "../kairo.js";
 
 const KAIRO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "kairo.js");
@@ -70,7 +71,7 @@ function makePoolFixture(o = {}) {
     // creación del TOKEN en pump.fun (CreateV2): firmantes = tokenCreators + la llave del mint; compra del dev a la curva = devBuyTokens
     tokenCreators: [DEV], tokenCreateSlot: 900, devBuyTokens: 0, devLaterBuys: [], coinCreator: null, curve: CURVE, curveAta: "CurveAta111", devAta: "DevAta111",
     buys: [{ slot: 1000, signer: "BuyerAAA", tokens: 10e6, sol: 4 }],
-    top: null, skipped: [], down: false, reversed: false, ...o,
+    top: null, skipped: [], down: false, reversed: false, curveHistoryHuge: false, heliusIndex: false, ...o,
   };
   if (!f.top) f.top = [{ address: f.tv, ui: f.poolTokensUi }, { address: "Holder1", ui: 20e6 }];
   const calls = [];
@@ -118,6 +119,7 @@ function makePoolFixture(o = {}) {
     switch (method) {
       case "getMultipleAccounts": return { context: { slot: 1 }, value: params[0].map(account) };
       case "getSignaturesForAddress":
+        if (params[0] === f.curve && f.curveHistoryHuge) return Array.from({ length: 1000 }, (_, i) => ({ signature: "CurveSwapSig" + (params[1]?.before ?? "") .slice(-6) + i, slot: f.createSlot - 1 - i, err: null }));
         if (params[0] === f.curve) return [{ signature: TOKEN_CREATE_SIG, slot: f.tokenCreateSlot, blockTime: f.blockTime - 100, err: null }];
         if (params[0] === f.devAta) return f.devLaterBuys.map((b, i) => ({ signature: "DevBuySig" + i, slot: b.slot, err: null })).reverse();
         return params[0] === f.lp ? [{ signature: "DepositSig", slot: f.createSlot + 50, blockTime: f.blockTime + 20, err: null }, { signature: CREATE_SIG, slot: f.createSlot, blockTime: f.blockTime, err: null }] : [];
@@ -139,6 +141,9 @@ function makePoolFixture(o = {}) {
       }
       case "getTokenLargestAccounts": return { context: { slot: 1 }, value: f.top.map((t) => ({ address: t.address, uiAmount: t.ui, uiAmountString: String(t.ui), decimals: 6, amount: String(t.ui * 1e6) })) };
       case "getSlot": return 123456;
+      case "getTransactionsForAddress":
+        if (f.heliusIndex && params[1]?.transactionDetails === "signatures" && params[0] === f.mint) return { data: [{ signature: TOKEN_CREATE_SIG, slot: f.tokenCreateSlot, err: null }] };
+        throw Object.assign(new Error("Method not found"), { rpcCode: -32601 });
       default: throw Object.assign(new Error("método no simulado " + method), { rpcCode: -32601 });
     }
   };
@@ -193,8 +198,9 @@ test("RPC: las etiquetas y textos redactados NUNCA contienen la API key ni la ru
   assert.equal(describeRpcEndpoint({ label: "custom_rpc", url: "https://node.example.com/abc/TOKEN123" }), "custom_rpc@node.example.com");
 });
 
-test("RPC: primario con HTTP 429 → 1 reintento contra el respaldo; rpcUsed indica el respaldo", async () => {
+test("RPC: primario con HTTP 429 → backoff con jitter y reintento en el primario; agotados los reintentos → respaldo; rpcUsed indica el respaldo", async () => {
   const hits = [];
+  const waits = [];
   const fetchImpl = async (url, init) => {
     hits.push(url);
     if (url.includes("helius")) return new Response("rate", { status: 429 });
@@ -202,12 +208,14 @@ test("RPC: primario con HTTP 429 → 1 reintento contra el respaldo; rpcUsed ind
     return new Response(JSON.stringify({ jsonrpc: "2.0", id: b.id, result: 42 }), { status: 200 });
   };
   const cfg = rpcConfigFromEnv({ HELIUS_API_KEY: "SECRETKEY99" });
-  const rpc = createSolanaRpc({ ...cfg, fetchImpl });
+  const rpc = createSolanaRpc({ ...cfg, fetchImpl, sleep: async (ms) => { waits.push(ms); }, random: () => 0.5 });
   const r = await rpc.call("getSlot", []);
   assert.equal(r.result, 42);
   assert.equal(r.fallback, true);
   assert.equal(r.rpcUsed, "public_rpc@api.mainnet-beta.solana.com");
-  assert.equal(hits.length, 2);
+  assert.equal(hits.length, 4, "3 intentos al primario (1 + 2 reintentos con backoff) + respaldo");
+  assert.deepEqual(waits, [188, 375], "backoff exponencial 250·2^k con jitter (0,75)");
+  assert.equal(rpc.stats.rateLimit429Count, 3);
   assert.equal(rpc.stats.fallbackUsed, 1);
   assert.ok(!JSON.stringify(rpc.stats).includes("SECRETKEY99"));
 });
@@ -1208,16 +1216,19 @@ test("WebSocket: accountSubscribe a tokenVault/solVault; con suscripción viva e
   sock.reply({ jsonrpc: "2.0", id: sock.sent[1].id, result: 12 });
   clock += 2000;
   const vaultReads = () => fx.calls.filter((c) => c.method === "getMultipleAccounts" && c.params[0].length === 2).length;
-  const n0 = vaultReads();
+  // Ronda 2: suscripción confirmada pero SIN accountNotification ⇒ el saldo es la semilla del polling ⇒ "poll", nunca "ws".
   const r2 = await reader.read(POOL_A.pool);
-  assert.equal(r2.source, "ws");
-  assert.equal(r2.rpcUsed, "helius_ws@mainnet.helius-rpc.com");
+  assert.equal(r2.source, "poll", "una lectura sembrada por RPC nunca sale como ws");
   assert.equal(r2.price, 84 / 190e6);
-  // notificación de la bóveda de SOL: 90 SOL
+  const tPoll = clock;
+  // notificaciones reales de ambas bóvedas: 190e6 fichas y 90 SOL
+  sock.reply({ jsonrpc: "2.0", method: "accountNotification", params: { subscription: 11, result: { context: { slot: 777 }, value: { data: [tokenAccData(POOL_A.mint, POOL_A.pool, 190e6 * 1e6), "base64"] } } } });
   sock.reply({ jsonrpc: "2.0", method: "accountNotification", params: { subscription: 12, result: { context: { slot: 777 }, value: { data: [tokenAccData(WSOL_MINT, POOL_A.pool, 90e9), "base64"] } } } });
   clock += 2000;
+  const n0 = vaultReads();
   const r3 = await reader.read(POOL_A.pool);
   assert.equal(r3.source, "ws");
+  assert.equal(r3.rpcUsed, "helius_ws@mainnet.helius-rpc.com");
   assert.equal(r3.poolSol, 90);
   assert.equal(r3.price, 90 / 190e6);
   assert.equal(r3.wsSlot, 777);
@@ -1227,9 +1238,13 @@ test("WebSocket: accountSubscribe a tokenVault/solVault; con suscripción viva e
   assert.equal(ws.status().connected, true);
   assert.equal(ws.status().subscriptions, 2);
   assert.ok(!JSON.stringify(ws.status()).includes("SECRETKEY"), "la API key del WS nunca sale en el estado");
-  // re-verificación periódica por polling (cada 15 s)
-  clock += 16_000;
-  assert.equal((await reader.read(POOL_A.pool)).source, "poll");
+  // re-verificación periódica por polling cada <= 5 s (por debajo de los 10 s de RPC_BLIND_EXIT)
+  assert.equal(reader.wsVerifyMs, 5000);
+  clock = tPoll + 4999;
+  assert.equal((await reader.read(POOL_A.pool)).source, "ws");
+  clock = tPoll + 5000;
+  assert.equal((await reader.read(POOL_A.pool)).source, "poll", "a los 5 s se re-verifica por polling");
+  assert.equal(vaultReads(), n0 + 1);
   // corte del WS ⇒ respaldo por polling, sin errores
   sock.close();
   clock += 2000;
@@ -1244,6 +1259,10 @@ test("WebSocket: accountSubscribe a tokenVault/solVault; con suscripción viva e
   sock2.reply({ jsonrpc: "2.0", id: sock2.sent[0].id, result: 21 });
   sock2.reply({ jsonrpc: "2.0", id: sock2.sent[1].id, result: 22 });
   clock += 2000;
+  assert.equal((await reader.read(POOL_A.pool)).source, "poll", "tras reconectar, sin notificación nueva sigue en poll");
+  sock2.reply({ jsonrpc: "2.0", method: "accountNotification", params: { subscription: 21, result: { context: { slot: 900 }, value: { data: [tokenAccData(POOL_A.mint, POOL_A.pool, 190e6 * 1e6), "base64"] } } } });
+  sock2.reply({ jsonrpc: "2.0", method: "accountNotification", params: { subscription: 22, result: { context: { slot: 900 }, value: { data: [tokenAccData(WSOL_MINT, POOL_A.pool, 91e9), "base64"] } } } });
+  clock += 1000;
   assert.equal((await reader.read(POOL_A.pool)).source, "ws");
   // posición cerrada ⇒ accountUnsubscribe
   reader.retainPools([]);
@@ -1269,4 +1288,232 @@ test("WebSocket: URL derivada (HELIUS_WS_URL > HELIUS_RPC_URL de Helius https→
   const reader = createPoolPriceReader({ rpc: fixtureRpc(makePoolFixture()), ws });
   assert.equal((await reader.read(POOL_A.pool)).source, "poll");
   assert.equal(typeof globalThis.WebSocket, "function", "Node 22 trae WebSocket nativo (cero dependencias)");
+});
+
+
+// ═════════════════════ Ronda 2 de auditoría de Brian ═════════════════════
+test("R2 creador: curva con > 5.000 firmas y SIN índice de Helius ⇒ create no resoluble ⇒ UNVERIFIED + CREATOR_UNRESOLVED, allowBuy=false (nunca CLEAN con curveSweepPct 0)", async () => {
+  for (const migrator of [UNOFFICIAL, OFFICIAL]) {
+    const fx = makePoolFixture({ migrator, curveHistoryHuge: true });
+    const { antiRug: a, evaluation: ev } = await auditPumpSwapPool({ rpc: fixtureRpc(fx), poolAddress: POOL_A.pool, now: () => NOON });
+    assert.equal(a.creatorUnresolved, true);
+    assert.equal(a.tokenCreatorSource, "unresolved");
+    assert.deepEqual(a.tokenCreatorSigners, []);
+    assert.equal(a.curveSweepPct, null, "sin creador verificado no hay curveSweepPct (ni 0)");
+    assert.ok(a.tokenCreateResolveAttempts.includes("curve_history_gt_5000_sigs"));
+    assert.equal(ev.layer2Status, "UNVERIFIED");
+    assert.ok(ev.flags.includes(ANTIRUG_FLAGS.creatorUnresolved) && ANTIRUG_FLAGS.creatorUnresolved === "CREATOR_UNRESOLVED");
+    assert.equal(ev.allowBuy, false);
+    assert.equal(ev.retryable, true);
+    assert.equal(a.rpcError, null, "no es un error RPC: es fail-closed por creador sin resolver");
+    assert.equal(fx.calls.filter((c) => c.method === "getSignaturesForAddress" && c.params[0] === CURVE).length, ANTIRUG_RULES.maxCurveSigPages);
+  }
+});
+
+test("R2 creador: con índice de Helius (getTransactionsForAddress asc) se resuelve el firmante REAL del CreateV2 aunque la curva tenga > 5.000 firmas", async () => {
+  const fx = makePoolFixture({ curveHistoryHuge: true, heliusIndex: true, tokenCreators: ["DmSQnF2HJPhDwpGcMUQ17X9iW5SBn5RV5zPGYWE6wQmG"] });
+  const rpc = { ...fixtureRpc(fx), primaryIsHelius: true };
+  const { antiRug: a, evaluation: ev } = await auditPumpSwapPool({ rpc, poolAddress: POOL_A.pool, now: () => NOON });
+  assert.equal(a.tokenCreateResolvedVia, "helius_getTransactionsForAddress_asc");
+  assert.equal(a.tokenCreateSig, TOKEN_CREATE_SIG);
+  assert.equal(a.tokenCreateIx, "CreateV2");
+  assert.deepEqual(a.tokenCreatorSigners, ["DmSQnF2HJPhDwpGcMUQ17X9iW5SBn5RV5zPGYWE6wQmG"]);
+  assert.equal(a.creatorUnresolved, false);
+  assert.equal(ev.layer2Status, "CLEAN");
+  assert.equal(fx.calls.filter((c) => c.method === "getSignaturesForAddress" && c.params[0] === CURVE).length, 0, "no pagina la curva");
+  const q = fx.calls.find((c) => c.method === "getTransactionsForAddress");
+  assert.deepEqual([q.params[0], q.params[1].sortOrder, q.params[1].limit], [POOL_A.mint, "asc", 1]);
+});
+
+test("R2 creador: la tx más antigua que NO es Create/CreateV2 de pump.fun no se acepta como creación ⇒ CREATOR_UNRESOLVED", async () => {
+  const fx = makePoolFixture();
+  const orig = fx.handler;
+  fx.handler = (m, p) => {
+    const r = orig(m, p);
+    if (m === "getTransaction" && p[0] === TOKEN_CREATE_SIG) { r.meta.logMessages = ["Program log: Instruction: Buy"]; }
+    return r;
+  };
+  const { antiRug: a, evaluation: ev } = await auditPumpSwapPool({ rpc: fixtureRpc(fx), poolAddress: POOL_A.pool, now: () => NOON });
+  assert.equal(a.creatorUnresolved, true);
+  assert.ok(a.tokenCreateResolveAttempts.includes("oldest_curve_tx_not_create"));
+  assert.equal(ev.layer2Status, "UNVERIFIED");
+  assert.ok(ev.flags.includes("CREATOR_UNRESOLVED"));
+});
+
+test("R2 WS: (a) la lectura inicial sembrada por RPC sale 'poll' aunque la suscripción esté confirmada; (b) solo una accountNotification real da 'ws'; (c) re-verificación <= 5 s (KAIRO_WS_REVERIFY_MS se limita a 5000)", async () => {
+  FakeWS.instances = [];
+  const fx = makePoolFixture();
+  let clock = NOON;
+  const ws = createVaultWsClient({ url: "wss://x.helius-rpc.com/?api-key=K", WebSocketImpl: FakeWS, label: "helius_ws@x", now: () => clock });
+  const reader = createPoolPriceReader({ rpc: fixtureRpc(fx), ws, now: () => clock, wsVerifyMs: 15000 });
+  assert.equal(reader.wsVerifyMs, 5000, "15000 configurado ⇒ efectivo 5000");
+  assert.equal(clampWsReverifyMs(3000), 3000);
+  assert.equal(clampWsReverifyMs(60000), WS_REVERIFY_MAX_MS);
+  assert.equal(getConfig({ KAIRO_WS_REVERIFY_MS: "15000" }).rpc.wsReverifyMs, 5000);
+  assert.equal(getConfig({}).rpc.wsReverifyMs, 5000);
+  assert.equal((await reader.read(POOL_A.pool)).source, "poll");
+  await tickWait();
+  const sock = FakeWS.instances[0];
+  sock.reply({ jsonrpc: "2.0", id: sock.sent[0].id, result: 1 });
+  sock.reply({ jsonrpc: "2.0", id: sock.sent[1].id, result: 2 });
+  const sources = [];
+  for (let i = 0; i < 3; i++) { clock += 1000; sources.push((await reader.read(POOL_A.pool)).source); }
+  assert.deepEqual(sources, ["poll", "poll", "poll"], "semilla HTTP nunca sale como ws");
+  // solo UNA bóveda notificada: todavía poll
+  sock.reply({ jsonrpc: "2.0", method: "accountNotification", params: { subscription: 2, result: { context: { slot: 50 }, value: { data: [tokenAccData(WSOL_MINT, POOL_A.pool, 85e9), "base64"] } } } });
+  clock += 1000;
+  assert.equal((await reader.read(POOL_A.pool)).source, "poll");
+  const tLast = clock;
+  sock.reply({ jsonrpc: "2.0", method: "accountNotification", params: { subscription: 1, result: { context: { slot: 50 }, value: { data: [tokenAccData(POOL_A.mint, POOL_A.pool, 190e6 * 1e6), "base64"] } } } });
+  clock += 1000;
+  const w = await reader.read(POOL_A.pool);
+  assert.equal(w.source, "ws"); assert.equal(w.poolSol, 85);
+  clock = tLast + 5000;
+  assert.equal((await reader.read(POOL_A.pool)).source, "poll", "re-verificación por polling a los 5 s");
+  ws.close();
+});
+
+test("R2 presupuesto RPC: ventana de 60 s por prioridad — low (sombras) se difiere sin cupo, normal (auditoría) conserva su reserva y high (stops) nunca se bloquea; métricas para /health", async () => {
+  let t = 1_000_000;
+  const fetchImpl = async (url, init) => { const b = JSON.parse(init.body); return new Response(JSON.stringify({ jsonrpc: "2.0", id: b.id, result: 1 }), { status: 200 }); };
+  const rpc = createSolanaRpc({ endpoints: [{ label: "helius", url: "https://mainnet.helius-rpc.com/?api-key=SECRETKEY77" }, { label: "public_rpc", url: DEFAULT_FALLBACK_RPC_URL }], fetchImpl, now: () => t, maxCallsPerMin: 10, reservedHighPerMin: 4, reservedNormalPerMin: 3, secrets: ["SECRETKEY77"] });
+  assert.equal(rpc.primaryIsHelius, true);
+  for (let i = 0; i < 3; i++) await rpc.call("getSlot", [], { priority: "low" });
+  await assert.rejects(rpc.call("getSlot", [], { priority: "low" }), (e) => e.budgetExceeded === true && e.priority === "low");
+  for (let i = 0; i < 3; i++) await rpc.call("getSlot", [], { priority: "normal" });
+  await assert.rejects(rpc.call("getSlot", [], { priority: "normal" }), (e) => e.budgetExceeded === true);
+  for (let i = 0; i < 8; i++) await rpc.call("getMultipleAccounts", [[]], { priority: "high" }); // el monitor de stops sigue aunque se pase del presupuesto
+  const b = rpc.budget();
+  assert.equal(b.callsLastMin, 14);
+  assert.equal(b.budgetPerMin, 10);
+  assert.equal(b.deferredLow, 1); assert.equal(b.deferredNormal, 1);
+  assert.equal(b.rateLimit429Count, 0);
+  assert.equal(rpc.canSpend("low"), false);
+  t += 60_000; // la ventana se desliza
+  assert.equal(rpc.callsLastMin(), 0);
+  assert.equal(rpc.canSpend("low"), true);
+  assert.ok(!JSON.stringify(b).includes("SECRETKEY77"));
+  // una sombra diferida por presupuesto NO alimenta el circuit breaker; la posición en papel (high) sí lee
+  const fx = makePoolFixture();
+  const inner = fixtureRpc(fx);
+  let allowLow = false;
+  const budgeted = { ...inner, call: async (m, p, o = {}) => { if (o.priority === "low" && !allowLow) throw Object.assign(new RpcError(m + ": presupuesto", { method: m, attempts: [] }), { budgetExceeded: true }); return inner.call(m, p, o); } };
+  const breaker = createRpcCircuitBreaker({ now: () => NOON });
+  const reader = createPoolPriceReader({ rpc: budgeted, breaker, now: () => NOON });
+  for (let i = 0; i < 5; i++) await assert.rejects(reader.read(POOL_B.pool, { priority: "low" }), (e) => e.budgetExceeded === true);
+  assert.equal(breaker.snapshot().consecutiveFailures, 0);
+  assert.equal(breaker.state, "CLOSED");
+  assert.equal((await reader.read(POOL_A.pool, { priority: "high" })).source, "poll");
+});
+
+test("R2 429: respeta Retry-After (con tope) y, si el primario se recupera, NO cae al respaldo", async () => {
+  const waits = [];
+  let n = 0;
+  const fetchImpl = async (url, init) => {
+    const b = JSON.parse(init.body);
+    if (url.includes("helius") && n++ === 0) return new Response("rate", { status: 429, headers: { "retry-after": "1" } });
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: b.id, result: url.includes("helius") ? "primario" : "respaldo" }), { status: 200 });
+  };
+  const rpc = createSolanaRpc({ ...rpcConfigFromEnv({ HELIUS_API_KEY: "K12345" }), fetchImpl, sleep: async (ms) => { waits.push(ms); } });
+  const r = await rpc.call("getSlot", []);
+  assert.equal(r.result, "primario");
+  assert.equal(r.fallback, false);
+  assert.deepEqual(waits, [1000]);
+  assert.equal(rpc.stats.rateLimit429Count, 1);
+  assert.equal(rpc.budget().backoffRetries, 1);
+  const rpc2 = createSolanaRpc({ ...rpcConfigFromEnv({ HELIUS_API_KEY: "K12345" }), fetchImpl: async () => new Response("x", { status: 429, headers: { "retry-after": "120" } }), sleep: async (ms) => { waits.push(ms); }, backoffMaxMs: 1500 });
+  await assert.rejects(rpc2.call("getSlot", []));
+  assert.deepEqual(waits.slice(1), [1500, 1500, 1500, 1500], "Retry-After de 120 s se limita a backoffMaxMs (2 reintentos en el primario y 2 en el respaldo)");
+  assert.equal(rpc2.stats.rateLimit429Count, 6);
+});
+
+test("R2 prefiltro DexScreener: liquidez baja según DexScreener NO descarta antes de auditar; decide realLiqUsd on-chain (>= $100k compra, < $100k rechazo con seguimiento en rejects.jsonl)", () => {
+  const c = goodCandidate({ poolSol: 30, liquidityUsd: 20_000 }); // prefiltro DexScreener: 30 × 2 × 1000 = $60.000
+  const ev = evaluateEntry(c, { nowMs: NOON, trades: [] });
+  assert.deepEqual(ev.reasons, ["LIQUIDITY_BELOW_100K_REAL"]);
+  assert.equal(ev.metrics.executionControl.realLiqSource, "dexscreener_pool_sol");
+  const gate = prefilterGate(ev);
+  assert.equal(gate.audit, true, "se audita on-chain igual");
+  assert.equal(gate.liquidityPrefilterFailed, true);
+  const clean = evaluateAntiRug(cleanAudit());
+  assert.equal(decideAfterAudit({ gate, evaluation: clean, antiRug: { realLiqUsd: 150_000 } }).action, "buy");
+  const low = decideAfterAudit({ gate, evaluation: clean, antiRug: { realLiqUsd: 60_000 } });
+  assert.equal(low.action, "reject");
+  assert.deepEqual(low.reasons, ["LIQUIDITY_BELOW_100K_REAL"]);
+  // con otra razón dura sí se rechaza antes de auditar
+  assert.equal(prefilterGate(evaluateEntry(goodCandidate({ poolSol: 30, m5Buys: 1 }), { nowMs: NOON, trades: [] })).audit, false);
+  // el rechazo por liquidez real queda en rejects.jsonl con seguimiento +15m/+24h
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kairo-r2liq-"));
+  const store = createRejectsStore({ rejectsFile: path.join(dir, "rejects.jsonl"), shadowFile: path.join(dir, "shadow-tracker.json"), now: () => NOON });
+  const line = store.recordReject({ reasons: low.reasons, contract: c.contract, chainId: "solana", poolAddress: c.poolAddress, alertPrice: c.alertPrice, priceUsd: c.priceUsd, values: { realLiqUsd: 60_000, dsLiqUsd: 20_000 } });
+  assert.equal(line.reason, "LIQUIDITY_BELOW_100K_REAL");
+  assert.equal(line.followup15mDueMs, NOON + 15 * MIN);
+  assert.equal(line.followup24hDueMs, NOON + 24 * H);
+  const rows = fs.readFileSync(path.join(dir, "rejects.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(rows.length, 1); assert.equal(rows[0].type, "REJECT");
+  assert.equal(store.summary().pendingFollowups, 2);
+  // liquidez on-chain baja + antiRug BLOCKED ⇒ block_shadow (sombra con flags)
+  const blocked = evaluateAntiRug(cleanAudit({ sameSlotAbsorbPct: 0.99 }));
+  assert.equal(decideAfterAudit({ gate, evaluation: blocked, antiRug: { realLiqUsd: 60_000 } }).action, "block_shadow");
+});
+
+const NIGHT = Date.UTC(2026, 11, 4, 1, 0); // 20:00 COT
+test("R2 NIGHT_WINDOW: de noche, un candidato que pasa todos los filtros y el antiRug abre SOMBRA shadow:true reason NIGHT_WINDOW (fuera del libro) con stop −8 % on-chain; de día compra en papel normal", async () => {
+  const c = goodCandidate({ dexScreenerPoolCreatedAt: NIGHT - 3 * H });
+  const ev = evaluateEntry(c, { nowMs: NIGHT, trades: [] });
+  assert.deepEqual(ev.reasons, ["NO_BUY_WINDOW_18_TO_06_BOGOTA"]);
+  const gate = prefilterGate(ev);
+  assert.equal(gate.audit, true); assert.equal(gate.nightWindow, true);
+  const clean = evaluateAntiRug(cleanAudit());
+  const d = decideAfterAudit({ gate, evaluation: clean, antiRug: { realLiqUsd: 168_000 } });
+  assert.equal(d.action, "night_shadow");
+  assert.equal(d.shadowReason, NIGHT_WINDOW_REASON);
+  const sh = buildShadowTrade(c, ev, { price: 84 / 190e6, poolSol: 84, priceUsd: c.priceUsd, flags: d.flags, reason: d.shadowReason, nowMs: NIGHT });
+  assert.equal(sh.shadow, true);
+  assert.equal(sh.reason, "NIGHT_WINDOW");
+  assert.ok(sh.id.startsWith("shadow-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kairo-night-"));
+  const store = createRejectsStore({ rejectsFile: path.join(dir, "rejects.jsonl"), shadowFile: path.join(dir, "shadow-tracker.json"), now: () => NIGHT });
+  const book = emptyBook();
+  store.addShadow(sh);
+  assert.equal(store.openShadows().length, 1);
+  assert.equal(book.trades.length, 0, "el P&L principal no se contamina");
+  // mismo seguimiento: precio del pool on-chain y stop −8 % con triggerPrice / stopGapPct
+  const fx = makePoolFixture();
+  const reader = createPoolPriceReader({ rpc: fixtureRpc(fx) });
+  fx.f.poolSolUi = 84 * 0.9;
+  const ticks = [];
+  await evaluateExit(sh, { nowMs: NIGHT + 2000, fetchDirectPoolPrice: async (t) => { const r = await reader.read(t.poolAddress, { priority: "low" }); ticks.push(buildTick(t, r, { tsMs: NIGHT + 2000 })); return r; }, blindExitMs: 10000 });
+  assert.equal(sh.status, "closed");
+  assert.equal(sh.exitReason, EXIT_REASONS.stop);
+  assert.ok(sh.triggerPrice > 0 && typeof sh.stopGapPct === "number");
+  assert.equal(ticks[0].shadow, true);
+  assert.equal(ticks[0].source, "poll");
+  store.onShadowClosed(sh);
+  const rows = fs.readFileSync(path.join(dir, "rejects.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(rows.map((r) => r.type), ["SHADOW_OPEN", "SHADOW_CLOSE"]);
+  assert.deepEqual(rows[0].flags, ["NIGHT_WINDOW"]);
+  assert.equal(rows[1].exitReason, EXIT_REASONS.stop);
+  // de día (06:00–18:00 COT) el mismo candidato compra en papel normal
+  const evDay = evaluateEntry(goodCandidate(), { nowMs: NOON, trades: [] });
+  assert.equal(evDay.pass, true);
+  const dDay = decideAfterAudit({ gate: prefilterGate(evDay), evaluation: clean, antiRug: { realLiqUsd: 168_000 } });
+  assert.equal(dDay.action, "buy");
+});
+
+test("R2 NIGHT_WINDOW: de noche, un candidato BLOQUEADO por antiRug queda como sombra bloqueada con sus flags (no NIGHT_WINDOW limpio)", () => {
+  const c = goodCandidate({ dexScreenerPoolCreatedAt: NIGHT - 3 * H });
+  const gate = prefilterGate(evaluateEntry(c, { nowMs: NIGHT, trades: [] }));
+  const blocked = evaluateAntiRug(cleanAudit({ sameSlotAbsorbPct: 0.99, buyerCosignedCreate: true }));
+  const d = decideAfterAudit({ gate, evaluation: blocked, antiRug: { realLiqUsd: 168_000 } });
+  assert.equal(d.action, "block_shadow");
+  assert.deepEqual(d.flags, ["SAME_SLOT_ABSORB_GE_80PCT", "BUYER_COSIGNED_CREATE"]);
+  assert.deepEqual(d.reasons, [REJECT_REASONS.blocked, "NO_BUY_WINDOW_18_TO_06_BOGOTA"]);
+  const sh = buildShadowTrade(c, evaluateEntry(c, { nowMs: NIGHT, trades: [] }), { price: 1e-7, flags: d.flags, reason: d.shadowReason, nowMs: NIGHT });
+  assert.equal(sh.shadow, true);
+  assert.equal(sh.reason, "ANTIRUG_BLOCKED");
+  assert.deepEqual(sh.flags, d.flags);
+  // UNVERIFIED de noche ⇒ retry (fail-closed), nunca sombra limpia
+  const unv = evaluateAntiRug(cleanAudit({ creatorUnresolved: true }));
+  assert.equal(decideAfterAudit({ gate, evaluation: unv, antiRug: { realLiqUsd: 168_000 } }).action, "retry");
 });
