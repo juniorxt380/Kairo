@@ -1,0 +1,33 @@
+{
+  "name": "kairo-dashboard",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Panel web KAIRO (React + Recharts + Vite + Nitro) que convive con kairo.js en el mismo servicio Railway y lee /app/data en tiempo real",
+  "scripts": {
+    "dev": "vite",
+    "dev:server": "nitro dev",
+    "build:client": "vite build",
+    "build:server": "nitro build",
+    "build": "npm run build:client && npm run build:server",
+    "start": "node start-all.mjs",
+    "start:dashboard": "node .output/server/index.mjs",
+    "test": "node --test --test-concurrency=1 test/*.test.mjs"
+  },
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "recharts": "^3.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "nitropack": "^2.12.0",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.0"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
