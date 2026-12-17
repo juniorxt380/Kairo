@@ -197,7 +197,14 @@ test("RPC: error JSON-RPC y timeout también disparan el reintento; si ambos fal
     return true;
   });
   assert.equal(n, 2);
-  const hang = (url, init) => new Promise((_, rej) => init.signal.addEventListener("abort", () => rej(new Error("timeout"))));
+  const hang = (url, init) => new Promise((_, rej) => {
+    // AbortSignal.timeout() no mantiene el event loop (timer unref). Sin un timer
+    // referenciado, node:test cancela la promesa pendiente antes de que aborte.
+    const keep = setTimeout(() => {}, 10000);
+    const fail = (err) => { clearTimeout(keep); rej(err); };
+    if (init.signal.aborted) fail(new Error("timeout"));
+    else init.signal.addEventListener("abort", () => fail(new Error("timeout")));
+  });
   const t0 = Date.now();
   const rpc2 = createSolanaRpc({ ...rpcConfigFromEnv({ HELIUS_API_KEY: "k9k9k9", KAIRO_RPC_TIMEOUT_MS: "100" }), fetchImpl: hang });
   await assert.rejects(rpc2.call("getSlot", []), RpcError);
