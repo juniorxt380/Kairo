@@ -108,7 +108,8 @@ anteriores (`STOP_LOSS_8PCT`, etc.).
 | `KAIRO_ONLY_PUMP_SUFFIX` | `true` = solo contratos que terminan en `pump` (rechazo `NOT_PUMP_CONTRACT`) |
 | `KAIRO_MIN_LIQUIDITY_USD` / `KAIRO_LIQ_MULT` | `0` (usa multiplicador) / `300` ⇒ piso `$75.000` = control de ejecución |
 | `KAIRO_LAYER2_SUPPLY_TRIGGER_PCT` | `5` = suministro en pool >= 5 % dispara verificación de capa 2 (nunca bloquea) |
-| `KAIRO_SOLANA_RPC_URL` / `KAIRO_RPC_TIMEOUT_MS` / `KAIRO_RPC_MAX_PAGES` | vacío (migrador y mismo slot quedan `null`) / `4000` / `5` |
+| `KAIRO_SOLANA_RPC_URL` / `HELIUS_RPC_URL` / `HELIUS_API_KEY` / `HELIUS_WS_URL` / `FALLBACK_RPC_URL` | primario propio / Helius / respaldo `https://api.mainnet-beta.solana.com` (ver DEPLOY-RAILWAY-ORACLE.md, "Capa on-chain") |
+| `KAIRO_RPC_TIMEOUT_MS` | `1500` (1 reintento contra el respaldo) |
 | `KAIRO_TRAILING_ACTIVATE_PCT` / `KAIRO_TRAILING_FLOOR_PCT` / `KAIRO_TRAILING_DROP_PCT` | `20` / `2.5` / `12` |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | vacíos = alertas de Telegram desactivadas. **Nunca** los escribas en el código |
 | `KAIRO_TELEGRAM_TIMEOUT_MS` | `5000` |

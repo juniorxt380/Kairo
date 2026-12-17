@@ -11,7 +11,7 @@ ENV_DIR="/etc/kairo"
 ENV_FILE="${ENV_DIR}/kairo.env"
 SERVICE_USER="${SERVICE_USER:-kairo}"
 HEALTH_PORT="${HEALTH_PORT:-3098}"
-NODE_MAJOR="${NODE_MAJOR:-20}"
+NODE_MAJOR="${NODE_MAJOR:-22}"
 
 if [[ "${EUID}" -ne 0 ]]; then
   echo "Ejecuta este script con sudo: sudo bash $0" >&2

@@ -17,7 +17,15 @@
 //   · Piso de liquidez $75.000 (300 × $250) = control de ejecución  KAIRO_MIN_LIQUIDITY_USD / KAIRO_LIQ_MULT
 //   · Suministro en pool >= 5 % = DISPARADOR de verificación de capa 2 (NUNCA bloquea solo)  KAIRO_LAYER2_SUPPLY_TRIGGER_PCT
 //   · Telemetría de entrada en trades.json: supplyInPool, poolSol, liquidityRatio, migratorSigner, sameSlotBuyer
-//     (null si no hay dato; nunca inventado). RPC de Solana opcional: KAIRO_SOLANA_RPC_URL.
+//     (null si no hay dato; nunca inventado).
+//
+// Capa on-chain (Brian), ver DEPLOY-RAILWAY-ORACLE.md:
+//   · RPC: KAIRO_SOLANA_RPC_URL > HELIUS_RPC_URL > HELIUS_API_KEY; respaldo FALLBACK_RPC_URL (mainnet-beta). 1,5 s + 1 reintento. rpcUsed redactado.
+//   · Stop −8 % con precio on-chain del pool PumpSwap (solVault/tokenVault, getMultipleAccounts "confirmed") cada 2 s; DexScreener solo alerta.
+//   · Circuit breaker: 3 fallos o última lectura > 6 s ⇒ noBuy/rpcDegraded; recupera tras 60 s sanos. Sin precio > 10 s ⇒ RPC_BLIND_EXIT.
+//   · antiRug FAIL-CLOSED (trade.antiRug): error RPC / dato faltante / > 8 s ⇒ UNVERIFIED ⇒ no compra (reintenta).
+//   · rejects.jsonl (+15 min / +24 h), ticks.jsonl, shadow-tracker.json (compras sombra de bloqueadas) en KAIRO_DATA_DIR.
+//   · node kairo.js --replay-pool <poolAddress> → auditoría antiRug real de un pool en JSON.
 //
 // Modo PAPEL: registra entradas/salidas simuladas en el libro JSON. No firma ni envía órdenes on-chain.
 //   KAIRO_MODE=paper (defecto). KAIRO_MODE=live se rechaza: no hay ejecución real implementada.
@@ -132,6 +140,9 @@ export function rulesFromEnv(env = process.env, base = RULES) {
     trailingActivatePct: num(env.KAIRO_TRAILING_ACTIVATE_PCT, base.trailingActivatePct),
     trailingFloorPct: num(env.KAIRO_TRAILING_FLOOR_PCT, base.trailingFloorPct),
     trailingDropPct: num(env.KAIRO_TRAILING_DROP_PCT, base.trailingDropPct),
+    // Franja de no compra (Bogotá). KAIRO_NO_BUY_START_HOUR=24 y KAIRO_NO_BUY_END_HOUR=0 la desactivan (útil en pruebas).
+    noBuyStartHour: Math.min(24, Math.max(0, Math.floor(num(env.KAIRO_NO_BUY_START_HOUR, base.noBuyStartHour)))),
+    noBuyEndHour: Math.min(24, Math.max(0, Math.floor(num(env.KAIRO_NO_BUY_END_HOUR, base.noBuyEndHour)))),
   });
 }
 
@@ -681,6 +692,7 @@ export const EXIT_REASONS = Object.freeze({
   maxHold: "max_hold_4h",
   dead: "timeout_dead_trade",
   sellers: "gecko_3_sellers",
+  blind: "RPC_BLIND_EXIT",
 });
 
 /** Precio del trailing stop: max(entrada × (1 + suelo%), máximo × (1 − caída%)). */
@@ -729,20 +741,32 @@ export function updateTelemetry(trade, price, nowMs, rules = RULES) {
  *  6) solo si sigue abierta y bajo la entrada → Gecko (3 billeteras venden juntas → gecko_3_sellers).
  * Muta `trade` y devuelve { events: [...] }.
  */
-export async function evaluateExit(trade, { nowMs = Date.now(), fetchDirectPoolPrice, fetchGeckoRecentSellers, rules = RULES, log } = {}) {
+export async function evaluateExit(trade, { nowMs = Date.now(), fetchDirectPoolPrice, fetchGeckoRecentSellers, rules = RULES, log, blindExitMs = null } = {}) {
   const events = [];
   if (trade.status !== "open") return { events };
   let price;
+  let reading = null;
   try {
-    price = toNum(await fetchDirectPoolPrice(trade));
+    const v = await fetchDirectPoolPrice(trade);
+    if (v && typeof v === "object") { reading = v; price = toNum(v.price); } else price = toNum(v);
   } catch (err) {
     log?.warn?.(`Vigilador: error leyendo precio directo de ${trade.symbol} (${err.message})`);
     price = NaN;
   }
   if (!isPosNum(price)) {
+    // Sin precio fresco > blindExitMs (10 s en el worker) => cierre a ciegas al último precio válido del pool.
+    const lastOk = Number.isFinite(trade.lastValidPriceMs) ? trade.lastValidPriceMs : trade.entryTimeMs;
+    if (isPosNum(blindExitMs) && Number.isFinite(lastOk) && nowMs - lastOk > blindExitMs) {
+      const px = isPosNum(trade.lastPrice) ? trade.lastPrice : trade.entryPrice;
+      closeTrade(trade, px, nowMs, EXIT_REASONS.blind, { lastValidPriceAgeMs: nowMs - lastOk, blindExitMs, exitPriceSource: "last_valid_pool_price" });
+      events.push({ type: "CLOSE", reason: EXIT_REASONS.blind, price: px });
+      return { events };
+    }
     events.push({ type: "NO_PRICE" });
     return { events };
   }
+  trade.lastValidPriceMs = nowMs;
+  if (reading) { trade.lastPoolSol = reading.poolSol ?? null; trade.lastPriceSource = reading.source ?? null; }
   const wasTrailing = trade.trailingActivated === true;
   updateTelemetry(trade, price, nowMs, rules);
   if (!wasTrailing && trade.trailingActivated) {
@@ -765,7 +789,13 @@ export async function evaluateExit(trade, { nowMs = Date.now(), fetchDirectPoolP
       return { events };
     }
   } else if (ratio <= rules.stopLossRatio + EPS) {
-    close(EXIT_REASONS.stop, { ratio: round(ratio), geckoConsulted: false });
+    // Primera lectura <= entrada x 0,92: precio de disparo, de salida (papel: misma lectura) y brecha vs el nivel del stop.
+    const stopPrice = trade.entryPrice * rules.stopLossRatio;
+    const stopGapPct = round((price / stopPrice - 1) * 100, 4);
+    trade.triggerPrice = price;
+    trade.stopPrice = stopPrice;
+    trade.stopGapPct = stopGapPct;
+    close(EXIT_REASONS.stop, { ratio: round(ratio), geckoConsulted: false, triggerPrice: price, stopPrice, exitPrice: price, stopGapPct, priceSource: reading?.source ?? null });
     return { events };
   }
 
@@ -788,6 +818,686 @@ export async function evaluateExit(trade, { nowMs = Date.now(), fetchDirectPoolP
     }
   }
   return { events };
+}
+
+// ───────────────────────────── Capa on-chain (Brian): RPC Solana + circuit breaker + precio del pool + antiRug ─────────────────────────────
+// Solo LECTURAS por JSON-RPC (getMultipleAccounts, getSignaturesForAddress, getTransaction, getBlock, getTokenLargestAccounts).
+// Nada se firma ni se envía: kairo.js sigue siendo SOLO papel.
+export const PUMPSWAP_PROGRAM_ID = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA";
+export const DEFAULT_FALLBACK_RPC_URL = "https://api.mainnet-beta.solana.com";
+export const DEFAULT_OFFICIAL_MIGRATORS = Object.freeze(["9C4nRvhhVquCKATjDCx5FKvNS9PNgNqgyWy9AcoDjYv5"]);
+export const ANTIRUG_RULES = Object.freeze({
+  pumpSuffix: "pump",
+  maxAccelerationExclusive: 12,   // accel >= 12 bloquea
+  sameSlotAbsorbBlock: 0.80,      // sameSlotAbsorbPct >= 0.80 (escala 0..1) bloquea
+  unofficialMigratorSolIn: 500,   // migrador no oficial con sameSlotSolIn >= 500 SOL bloquea
+  unofficialCurveSweep: 0.75,     // … o curveSweepPct >= 0.75 bloquea
+  top1HolderMax: 0.50,            // top1HolderPct > 0.50 (sin la bóveda del pool) bloquea
+  layer2ForcePctSupply: 0.05,     // pctSupplyEnPool < 0.05 con poolSol >= 500 → fuerza capa 2 (NO bloquea solo)
+  layer2ForcePoolSol: 500,
+  maxAuditLatencyMs: 8000,        // auditoría > 8 s → UNVERIFIED → no compra
+  sameSlotWindow: 2,              // slots slot..slot+2
+});
+export const ANTIRUG_FLAGS = Object.freeze({
+  noPump: "NO_PUMP_SUFFIX",
+  accel: "ACCEL_GE_12",
+  absorb: "SAME_SLOT_ABSORB_GE_80PCT",
+  cosign: "BUYER_COSIGNED_CREATE",
+  migratorSol: "UNOFFICIAL_MIGRATOR_SOL_IN_GE_500",
+  migratorSweep: "UNOFFICIAL_MIGRATOR_CURVE_SWEEP_GE_75PCT",
+  top1: "TOP1_HOLDER_GT_50PCT",
+  layer2Forced: "LAYER2_CHECK_FORCED_LOW_SUPPLY_HIGH_SOL",
+  rpcError: "RPC_ERROR",
+  latency: "AUDIT_LATENCY_GT_8S",
+  missing: "ONCHAIN_DATA_MISSING",
+});
+export const REJECT_REASONS = Object.freeze({
+  rpcDegraded: "RPC_DEGRADED_NO_BUY",
+  unverified: "ANTIRUG_UNVERIFIED_RETRY",
+  blocked: "ANTIRUG_BLOCKED",
+});
+
+const B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+/** Base58 (Bitcoin/Solana) sin dependencias. */
+export function base58Encode(bytes) {
+  const src = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes);
+  const digits = [];
+  for (const byte of src) {
+    let carry = byte;
+    for (let j = 0; j < digits.length; j++) { carry += digits[j] << 8; digits[j] = carry % 58; carry = (carry / 58) | 0; }
+    while (carry) { digits.push(carry % 58); carry = (carry / 58) | 0; }
+  }
+  let out = "";
+  for (const byte of src) { if (byte !== 0) break; out += "1"; }
+  for (let i = digits.length - 1; i >= 0; i--) out += B58_ALPHABET[digits[i]];
+  return out;
+}
+
+const trimStr = (v) => String(v ?? "").trim();
+const hostOf = (url) => { try { return new URL(url).host; } catch { return "invalid-url"; } };
+
+/**
+ * Cadena de RPC: primario = KAIRO_SOLANA_RPC_URL || HELIUS_RPC_URL || Helius construido con HELIUS_API_KEY;
+ * respaldo = FALLBACK_RPC_URL (|| KAIRO_PUBLIC_SOLANA_RPC_URL) || https://api.mainnet-beta.solana.com.
+ * Timeout 1,5 s por llamada (KAIRO_RPC_TIMEOUT_MS) y 1 reintento contra el respaldo.
+ * Las URL completas solo viven aquí; hacia fuera solo salen etiquetas redactadas (proveedor@host).
+ */
+export function rpcConfigFromEnv(env = process.env) {
+  const int = (v, d) => (v !== undefined && String(v).trim() !== "" && Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : d);
+  const custom = trimStr(env.KAIRO_SOLANA_RPC_URL);
+  const heliusRpc = trimStr(env.HELIUS_RPC_URL);
+  const heliusKey = trimStr(env.HELIUS_API_KEY);
+  const helius = heliusRpc || (heliusKey ? "https://mainnet.helius-rpc.com/?api-key=" + encodeURIComponent(heliusKey) : "");
+  const fallbackUrl = trimStr(env.FALLBACK_RPC_URL) || trimStr(env.KAIRO_PUBLIC_SOLANA_RPC_URL) || DEFAULT_FALLBACK_RPC_URL;
+  const endpoints = [];
+  if (custom) endpoints.push({ label: "custom_rpc", url: custom });
+  else if (helius) endpoints.push({ label: "helius", url: helius });
+  if (!endpoints.some((e) => e.url === fallbackUrl)) endpoints.push({ label: fallbackUrl === DEFAULT_FALLBACK_RPC_URL ? "public_rpc" : "fallback_rpc", url: fallbackUrl });
+  const wsUrl = trimStr(env.HELIUS_WS_URL);
+  return {
+    endpoints,
+    wsUrl,
+    wsConfigured: Boolean(wsUrl),
+    timeoutMs: int(env.KAIRO_RPC_TIMEOUT_MS, 1500),
+    heavyTimeoutMs: int(env.KAIRO_RPC_HEAVY_TIMEOUT_MS, 4000),
+    secrets: [heliusKey, heliusRpc, custom, helius, trimStr(env.FALLBACK_RPC_URL), wsUrl].filter((s) => s.length >= 4),
+  };
+}
+
+/** Etiqueta pública de un endpoint: "helius@mainnet.helius-rpc.com" (nunca la query ni la ruta, donde viajan las claves). */
+export function describeRpcEndpoint(ep) {
+  return ep.label + "@" + hostOf(ep.url);
+}
+
+/** Quita claves y URLs completas de cualquier texto (deja solo el host). */
+export function redactRpcText(text, secrets = []) {
+  let out = String(text ?? "");
+  for (const s of secrets) if (s && s.length >= 4) out = out.split(s).join("[oculto]");
+  out = out.replace(/([?&](?:api[-_]?key|apikey|token|key)=)[^&\s"']+/gi, "$1[oculto]");
+  out = out.replace(/(?:https?|wss?):\/\/[^\s"']+/gi, (u) => { try { return new URL(u).host; } catch { return "[url]"; } });
+  return out;
+}
+
+export class RpcError extends Error {
+  constructor(message, { method, attempts = [] } = {}) { super(message); this.name = "RpcError"; this.method = method; this.attempts = attempts; }
+}
+
+/**
+ * Cliente JSON-RPC mínimo con timeout, 1 reintento contra el respaldo (HTTP 429/5xx, red, timeout o error JSON-RPC)
+ * y rpcUsed (etiqueta redactada) en cada respuesta.
+ */
+export function createSolanaRpc({ endpoints, timeoutMs = 1500, heavyTimeoutMs = 4000, heavyMethods = ["getBlock"], fetchImpl = globalThis.fetch, secrets = [], now = Date.now } = {}) {
+  if (!Array.isArray(endpoints) || endpoints.length === 0) throw new Error("createSolanaRpc: sin endpoints");
+  let id = 0;
+  const primary = endpoints[0];
+  const fallback = endpoints[endpoints.length - 1];
+  const attemptsPlan = [primary, fallback]; // 1 intento + 1 reintento contra el respaldo (si solo hay respaldo, se reintenta en él)
+  const stats = { calls: 0, ok: 0, failures: 0, fallbackUsed: 0, lastRpcUsed: null, lastError: null, lastOkMs: null, lastLatencyMs: null };
+  const redact = (t) => redactRpcText(t, secrets);
+  async function callOne(ep, method, params) {
+    const to = heavyMethods.includes(method) ? Math.max(timeoutMs, heavyTimeoutMs) : timeoutMs;
+    const res = await fetchImpl(ep.url, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }),
+      signal: AbortSignal.timeout(to),
+    });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const j = await res.json();
+    if (j?.error) throw Object.assign(new Error(("JSON-RPC " + (j.error.code ?? "") + " " + (j.error.message ?? "")).trim()), { rpcCode: j.error.code });
+    return j.result;
+  }
+  async function call(method, params = []) {
+    stats.calls++;
+    const attempts = [];
+    for (let i = 0; i < attemptsPlan.length; i++) {
+      const ep = attemptsPlan[i];
+      const t0 = now();
+      try {
+        const result = await callOne(ep, method, params);
+        const rpcUsed = describeRpcEndpoint(ep);
+        stats.ok++; stats.lastRpcUsed = rpcUsed; stats.lastOkMs = now(); stats.lastLatencyMs = now() - t0;
+        if (i > 0) stats.fallbackUsed++;
+        return { result, rpcUsed, fallback: i > 0, attempts, latencyMs: now() - t0 };
+      } catch (e) {
+        attempts.push({ rpcUsed: describeRpcEndpoint(ep), error: redact(e?.message || e), rpcCode: e?.rpcCode ?? null });
+      }
+    }
+    stats.failures++;
+    const msg = method + ": " + attempts.map((a) => a.rpcUsed + " → " + a.error).join(" | ");
+    stats.lastError = msg;
+    throw new RpcError(msg, { method, attempts });
+  }
+  return { call, stats, redact, endpoints: endpoints.map(describeRpcEndpoint), primary: describeRpcEndpoint(primary), fallback: describeRpcEndpoint(fallback) };
+}
+
+/**
+ * Circuit breaker del RPC: 3 fallos consecutivos O última lectura válida hace > 6 s ⇒ OPEN (noBuy=true, rpcDegraded=true).
+ * Con lecturas sanas pasa a HALF_OPEN y solo vuelve a CLOSED tras 60 s seguidos sanos (un fallo en HALF_OPEN reabre).
+ */
+export function createRpcCircuitBreaker({ failThreshold = 3, staleMs = 6000, recoveryMs = 60000, now = Date.now } = {}) {
+  const createdMs = now();
+  const s = { state: "CLOSED", consecutiveFailures: 0, lastOkMs: null, lastFailMs: null, openedAtMs: null, healthySinceMs: null, trips: 0, lastTripReason: null, lastTransitionMs: createdMs };
+  const set = (st, t) => { if (s.state !== st) { s.state = st; s.lastTransitionMs = t; } };
+  const trip = (reason, t) => {
+    if (s.state !== "OPEN") { s.trips++; s.openedAtMs = t; }
+    set("OPEN", t); s.healthySinceMs = null; s.lastTripReason = reason;
+  };
+  const maybeClose = (t) => {
+    if (s.state === "HALF_OPEN" && s.healthySinceMs !== null && t - s.healthySinceMs >= recoveryMs && s.lastOkMs !== null && t - s.lastOkMs <= staleMs) {
+      set("CLOSED", t); s.healthySinceMs = null; s.openedAtMs = null;
+    }
+  };
+  const snapshot = (t = now()) => ({
+    state: s.state,
+    noBuy: s.state !== "CLOSED",
+    rpcDegraded: s.state !== "CLOSED",
+    consecutiveFailures: s.consecutiveFailures,
+    lastOkAgeMs: s.lastOkMs === null ? null : Math.max(0, t - s.lastOkMs),
+    healthyForMs: s.healthySinceMs === null ? null : Math.max(0, t - s.healthySinceMs),
+    trips: s.trips,
+    lastTripReason: s.lastTripReason,
+    thresholds: { failThreshold, staleMs, recoveryMs },
+  });
+  return {
+    recordSuccess(t = now()) {
+      s.consecutiveFailures = 0; s.lastOkMs = t;
+      if (s.state === "OPEN") { set("HALF_OPEN", t); s.healthySinceMs = t; }
+      maybeClose(t);
+      return snapshot(t);
+    },
+    recordFailure(t = now()) {
+      s.consecutiveFailures++; s.lastFailMs = t;
+      if (s.consecutiveFailures >= failThreshold) trip("consecutive_failures_" + failThreshold, t);
+      else if (s.state === "HALF_OPEN") trip("failure_during_recovery", t);
+      return snapshot(t);
+    },
+    /** Comprueba la antigüedad de la última lectura válida (> staleMs ⇒ OPEN) y la recuperación de 60 s. */
+    evaluate(t = now()) {
+      const ref = s.lastOkMs ?? createdMs;
+      if (s.state !== "OPEN" && t - ref > staleMs) trip("last_valid_reading_gt_" + staleMs + "ms", t);
+      maybeClose(t);
+      return snapshot(t);
+    },
+    snapshot,
+    get state() { return s.state; },
+  };
+}
+
+// ── Layouts on-chain (PumpSwap AMM, SPL Token)
+/** Pool de PumpSwap: 8 discriminador · bump u8 · index u16 · creator · base_mint · quote_mint · lp_mint · pool_base_token_account · pool_quote_token_account · lp_supply u64 … */
+export function parsePumpSwapPool(base64Data) {
+  const buf = Buffer.from(String(base64Data ?? ""), "base64");
+  if (buf.length < 211) throw new Error("cuenta de pool PumpSwap demasiado corta (" + buf.length + " bytes)");
+  const pk = (o) => base58Encode(buf.subarray(o, o + 32));
+  return {
+    creator: pk(11),
+    baseMint: pk(43),
+    quoteMint: pk(75),
+    lpMint: pk(107),
+    poolBaseTokenAccount: pk(139),
+    poolQuoteTokenAccount: pk(171),
+  };
+}
+
+/** Cuenta SPL Token: mint(32) · owner(32) · amount u64 LE. */
+export function parseTokenAccount(base64Data) {
+  const buf = Buffer.from(String(base64Data ?? ""), "base64");
+  if (buf.length < 72) throw new Error("cuenta de token demasiado corta (" + buf.length + " bytes)");
+  return { mint: base58Encode(buf.subarray(0, 32)), owner: base58Encode(buf.subarray(32, 64)), amount: buf.readBigUInt64LE(64) };
+}
+
+/** Mint SPL: supply u64 LE en 36, decimals u8 en 44. */
+export function parseMintAccount(base64Data) {
+  const buf = Buffer.from(String(base64Data ?? ""), "base64");
+  if (buf.length < 45) throw new Error("cuenta mint demasiado corta (" + buf.length + " bytes)");
+  return { supply: buf.readBigUInt64LE(36), decimals: buf.readUInt8(44) };
+}
+
+const uiAmount = (raw, decimals) => Number(raw) / 10 ** decimals;
+
+/** Precio del pool = solVault / tokenVault (SOL por token, en unidades de UI). */
+export function poolPriceFromVaults({ tokenAmountRaw, solAmountRaw, tokenDecimals, solDecimals = 9 }) {
+  const poolTokens = uiAmount(tokenAmountRaw, tokenDecimals);
+  const poolSol = uiAmount(solAmountRaw, solDecimals);
+  if (!(poolTokens > 0) || !(poolSol > 0)) throw new Error("bóvedas vacías: no hay precio de pool");
+  return { price: poolSol / poolTokens, poolSol, poolTokens };
+}
+
+const B64_CONFIRMED = Object.freeze({ encoding: "base64", commitment: "confirmed" });
+
+/** Resuelve la orientación del pool (cuál bóveda es SOL) y los decimales del token. */
+async function resolvePumpSwapMeta(call, poolAddress) {
+  const pv = await call("getMultipleAccounts", [[poolAddress], B64_CONFIRMED]);
+  const acc = pv?.value?.[0];
+  if (!acc) throw new Error("pool " + shortAddress(poolAddress) + " no encontrado on-chain");
+  if (acc.owner !== PUMPSWAP_PROGRAM_ID) throw Object.assign(new Error("el pool no pertenece a PumpSwap (owner " + acc.owner + ")"), { notPumpSwap: true });
+  const p = parsePumpSwapPool(acc.data?.[0]);
+  let mint, tokenVault, solVault;
+  if (p.quoteMint === WSOL_MINT) { mint = p.baseMint; tokenVault = p.poolBaseTokenAccount; solVault = p.poolQuoteTokenAccount; }
+  else if (p.baseMint === WSOL_MINT) { mint = p.quoteMint; tokenVault = p.poolQuoteTokenAccount; solVault = p.poolBaseTokenAccount; }
+  else throw new Error("el pool no cotiza contra WSOL");
+  return { poolAddress, mint, tokenVault, solVault, lpMint: p.lpMint, poolCreator: p.creator };
+}
+
+/**
+ * Lector del precio on-chain del pool (cada 2 s desde el vigilador): getMultipleAccounts(tokenVault, solVault, commitment "confirmed").
+ * Alimenta el circuit breaker. DexScreener NUNCA se usa aquí.
+ */
+export function createPoolPriceReader({ rpc, breaker = null, now = Date.now } = {}) {
+  const metaCache = new Map();
+  const call = async (m, p) => (await rpc.call(m, p));
+  async function meta(poolAddress) {
+    if (metaCache.has(poolAddress)) return metaCache.get(poolAddress);
+    const out = await resolvePumpSwapMeta(async (m, p) => (await call(m, p)).result, poolAddress);
+    const mintAcc = (await call("getMultipleAccounts", [[out.mint], B64_CONFIRMED])).result?.value?.[0];
+    if (!mintAcc) throw new Error("mint no encontrado");
+    out.tokenDecimals = parseMintAccount(mintAcc.data?.[0]).decimals;
+    metaCache.set(poolAddress, out);
+    return out;
+  }
+  async function read(poolAddress) {
+    try {
+      if (!poolAddress) throw new Error("operación sin poolAddress");
+      const m = await meta(poolAddress);
+      const r = await call("getMultipleAccounts", [[m.tokenVault, m.solVault], B64_CONFIRMED]);
+      const [tv, sv] = r.result?.value ?? [];
+      if (!tv || !sv) throw new Error("bóvedas del pool no disponibles");
+      const tok = parseTokenAccount(tv.data?.[0]);
+      const sol = parseTokenAccount(sv.data?.[0]);
+      const px = poolPriceFromVaults({ tokenAmountRaw: tok.amount, solAmountRaw: sol.amount, tokenDecimals: m.tokenDecimals });
+      breaker?.recordSuccess(now());
+      return { ...px, source: r.fallback ? "fallback" : "poll", rpcUsed: r.rpcUsed, tsMs: now() };
+    } catch (e) {
+      breaker?.recordFailure(now());
+      throw e;
+    }
+  }
+  return { read, meta, prime: (poolAddress, m) => metaCache.set(poolAddress, m), cache: metaCache };
+}
+
+/**
+ * Evaluación PURA y determinista del antiRug sobre los datos auditados (escala 0..1 en porcentajes).
+ * Prioridad: cualquier regla de bloqueo con dato real ⇒ BLOCKED; si no, error RPC / latencia > 8 s / dato faltante ⇒ UNVERIFIED; si no, CLEAN.
+ * allowBuy solo si capa 1 y capa 2 están CLEAN (fail-closed).
+ */
+export function evaluateAntiRug(a, { acceleration = null, contract = a?.mint, rules = ANTIRUG_RULES } = {}) {
+  const F = ANTIRUG_FLAGS;
+  const l1 = [];
+  if (!String(contract ?? "").endsWith(rules.pumpSuffix)) l1.push(F.noPump);
+  if (Number.isFinite(acceleration) && acceleration >= rules.maxAccelerationExclusive - EPS) l1.push(F.accel);
+  const fin = (x) => typeof x === "number" && Number.isFinite(x);
+  const blocks = [];
+  if (fin(a?.sameSlotAbsorbPct) && a.sameSlotAbsorbPct >= rules.sameSlotAbsorbBlock - EPS) blocks.push(F.absorb);
+  if (a?.buyerCosignedCreate === true) blocks.push(F.cosign);
+  if (a?.migratorIsOfficial === false) {
+    if (fin(a?.sameSlotSolIn) && a.sameSlotSolIn >= rules.unofficialMigratorSolIn - EPS) blocks.push(F.migratorSol);
+    if (fin(a?.curveSweepPct) && a.curveSweepPct >= rules.unofficialCurveSweep - EPS) blocks.push(F.migratorSweep);
+  }
+  if (fin(a?.top1HolderPct) && a.top1HolderPct > rules.top1HolderMax + EPS) blocks.push(F.top1);
+  const info = [];
+  if (fin(a?.pctSupplyEnPool) && fin(a?.poolSol) && a.pctSupplyEnPool < rules.layer2ForcePctSupply && a.poolSol >= rules.layer2ForcePoolSol - EPS) info.push(F.layer2Forced);
+  const unverified = [];
+  if (a?.rpcError) unverified.push(F.rpcError);
+  if (fin(a?.auditLatencyMs) && a.auditLatencyMs > rules.maxAuditLatencyMs) unverified.push(F.latency);
+  const missing = [];
+  if (!fin(a?.sameSlotAbsorbPct)) missing.push("sameSlotAbsorbPct");
+  if (typeof a?.buyerCosignedCreate !== "boolean") missing.push("buyerCosignedCreate");
+  if (typeof a?.migratorIsOfficial !== "boolean") missing.push("migratorIsOfficial");
+  if (a?.migratorIsOfficial === false && (!fin(a?.sameSlotSolIn) || !fin(a?.curveSweepPct))) missing.push("sameSlotSolIn|curveSweepPct");
+  if (!fin(a?.top1HolderPct)) missing.push("top1HolderPct");
+  if (missing.length && !a?.rpcError) unverified.push(F.missing);
+  const layer1Status = l1.length ? "BLOCKED" : "CLEAN";
+  const layer2Status = blocks.length ? "BLOCKED" : unverified.length || missing.length ? "UNVERIFIED" : "CLEAN";
+  const flags = [...l1, ...blocks, ...unverified, ...info];
+  return {
+    layer1Status,
+    layer2Status,
+    flags,
+    blockingFlags: [...l1, ...blocks],
+    missing,
+    layer2Forced: info.includes(F.layer2Forced),
+    allowBuy: layer1Status === "CLEAN" && layer2Status === "CLEAN",
+    retryable: layer1Status === "CLEAN" && layer2Status === "UNVERIFIED",
+  };
+}
+
+const balDelta = (meta, keys, account) => {
+  let pre = 0, post = 0, seen = false;
+  for (const b of meta?.preTokenBalances || []) if (keys[b.accountIndex] === account) { pre = Number(b.uiTokenAmount?.uiAmountString ?? b.uiTokenAmount?.uiAmount ?? 0); seen = true; }
+  for (const b of meta?.postTokenBalances || []) if (keys[b.accountIndex] === account) { post = Number(b.uiTokenAmount?.uiAmountString ?? b.uiTokenAmount?.uiAmount ?? 0); seen = true; }
+  return seen ? post - pre : 0;
+};
+const keyList = (tx) => (tx?.transaction?.message?.accountKeys ?? tx?.transaction?.accountKeys ?? []).map((k) => (typeof k === "string" ? { pubkey: k, signer: false } : k));
+
+/** Objeto trade.antiRug vacío (todos los campos de Brian, null hasta tener dato real). */
+export function emptyAntiRug(poolAddress = null, mint = null) {
+  return {
+    poolAddress, mint, poolCreateSig: null, poolCreateSlot: null, poolCreateTimeMs: null,
+    migratorSigner: null, migratorIsOfficial: null, creatorSigners: [], curveSweepPct: null,
+    sameSlotBuyers: [], sameSlotAbsorbPct: null, sameSlotSolIn: null, buyerCosignedCreate: null,
+    poolTokens: null, poolSol: null, pctSupplyEnPool: null, realLiqUsd: null, dsLiqUsd: null, ratioDsReal: null,
+    top1HolderPct: null, layer1Status: null, layer2Status: null, flags: [], auditLatencyMs: null, rpcUsed: [],
+  };
+}
+
+/**
+ * Auditoría antiRug on-chain de un pool PumpSwap (fail-closed). Definiciones (documentadas en DEPLOY-RAILWAY-ORACLE.md):
+ *  · creación = la transacción más antigua del lp_mint del pool (debe tocar el pool); creatorSigners = sus firmantes; migratorSigner = su pagador.
+ *  · ventana = transacciones de getBlock en slot..slot+2 que tocan el pool (sin la creación).
+ *  · sameSlotAbsorbPct = fichas que salieron de la bóveda en la ventana / fichas depositadas en la creación (0..1).
+ *  · sameSlotSolIn = SOL que entró a la bóveda de SOL en la ventana.  curveSweepPct = mayor compra de una sola billetera en la ventana / fichas iniciales.
+ *  · buyerCosignedCreate = algún comprador o firmante de la ventana también firmó la creación.
+ *  · top1HolderPct = mayor cuenta de getTokenLargestAccounts sin la bóveda del pool / suministro.
+ * Todas las llamadas getTransaction/getBlock usan maxSupportedTransactionVersion: 1.
+ */
+export async function auditPumpSwapPool({ rpc, poolAddress, expectedMint = null, candidate = null, acceleration = null, officialMigrators = DEFAULT_OFFICIAL_MIGRATORS, rules = ANTIRUG_RULES, now = Date.now, maxSigPages = 3 } = {}) {
+  const t0 = now();
+  const a = emptyAntiRug(poolAddress, expectedMint);
+  a.dsLiqUsd = isPosNum(toNum(candidate?.liquidityUsd)) ? toNum(candidate.liquidityUsd) : null;
+  const used = new Set();
+  let meta = null;
+  const deadline = () => { if (now() - t0 > rules.maxAuditLatencyMs) throw new Error("auditoría superó " + rules.maxAuditLatencyMs + " ms"); };
+  const call = async (m, p) => { deadline(); const r = await rpc.call(m, p); used.add(r.rpcUsed); return r.result; };
+  try {
+    meta = await resolvePumpSwapMeta(call, poolAddress);
+    if (expectedMint && expectedMint !== meta.mint) throw new Error("mint del pool (" + meta.mint + ") distinto del candidato");
+    a.mint = meta.mint;
+    const vv = await call("getMultipleAccounts", [[meta.tokenVault, meta.solVault, meta.mint], B64_CONFIRMED]);
+    const [tv, sv, mv] = vv?.value ?? [];
+    if (!tv || !sv || !mv) throw new Error("bóvedas o mint no disponibles");
+    const mint = parseMintAccount(mv.data?.[0]);
+    meta.tokenDecimals = mint.decimals;
+    const px = poolPriceFromVaults({ tokenAmountRaw: parseTokenAccount(tv.data?.[0]).amount, solAmountRaw: parseTokenAccount(sv.data?.[0]).amount, tokenDecimals: mint.decimals });
+    meta.price = px.price;
+    const supplyUi = uiAmount(mint.supply, mint.decimals);
+    a.poolTokens = round(px.poolTokens, 6);
+    a.poolSol = round(px.poolSol, 9);
+    a.pctSupplyEnPool = supplyUi > 0 ? round(px.poolTokens / supplyUi, 6) : null;
+    const pUsd = toNum(candidate?.priceUsd), pNat = toNum(candidate?.priceNative);
+    if (isPosNum(pUsd) && isPosNum(pNat)) {
+      const solUsd = pUsd / pNat;
+      a.realLiqUsd = round(2 * px.poolSol * solUsd, 2);
+      if (a.dsLiqUsd !== null && a.realLiqUsd > 0) a.ratioDsReal = round(a.dsLiqUsd / a.realLiqUsd, 4);
+    }
+    // Creación del pool: la firma más antigua del lp_mint.
+    let before, oldest = null;
+    for (let page = 0; page < maxSigPages; page++) {
+      const sigs = await call("getSignaturesForAddress", [meta.lpMint, { limit: 1000, commitment: "confirmed", ...(before ? { before } : {}) }]);
+      if (!Array.isArray(sigs) || sigs.length === 0) break;
+      oldest = sigs[sigs.length - 1];
+      if (sigs.length < 1000) { before = null; break; }
+      before = oldest.signature;
+      if (page === maxSigPages - 1) throw new Error("historial del lp_mint > " + maxSigPages * 1000 + " firmas");
+    }
+    if (!oldest) throw new Error("no se encontró la transacción de creación del pool");
+    const tx = await call("getTransaction", [oldest.signature, { encoding: "jsonParsed", maxSupportedTransactionVersion: 1, commitment: "confirmed" }]);
+    const ck = keyList(tx);
+    const ckeys = ck.map((k) => k.pubkey);
+    if (!ckeys.includes(poolAddress)) throw new Error("la transacción más antigua del lp_mint no toca el pool");
+    a.poolCreateSig = oldest.signature;
+    a.poolCreateSlot = Number(tx.slot ?? oldest.slot);
+    a.poolCreateTimeMs = Number.isFinite(Number(tx.blockTime ?? oldest.blockTime)) ? Number(tx.blockTime ?? oldest.blockTime) * 1000 : null;
+    a.creatorSigners = ck.filter((k) => k.signer).map((k) => k.pubkey);
+    a.migratorSigner = a.creatorSigners[0] ?? null;
+    a.migratorIsOfficial = a.migratorSigner ? officialMigrators.includes(a.migratorSigner) : null;
+    const initialTokens = balDelta(tx.meta, ckeys, meta.tokenVault);
+    if (!(initialTokens > 0)) throw new Error("no se pudo leer el depósito inicial de fichas en la creación");
+    // Ventana slot..slot+2 (getBlock, detalle "accounts").
+    const buyers = new Map();
+    const creators = new Set(a.creatorSigners);
+    let absorbed = 0, solIn = 0, cosigned = false;
+    for (let s = a.poolCreateSlot; s <= a.poolCreateSlot + rules.sameSlotWindow; s++) {
+      let blk;
+      try {
+        blk = await call("getBlock", [s, { encoding: "jsonParsed", transactionDetails: "accounts", maxSupportedTransactionVersion: 1, rewards: false, commitment: "confirmed" }]);
+      } catch (e) {
+        if (e?.attempts?.length && e.attempts.every((x) => [-32007, -32009].includes(x.rpcCode))) continue; // slot saltado / sin bloque: ventana vacía
+        throw e;
+      }
+      for (const t of blk?.transactions ?? []) {
+        if (t?.meta?.err) continue;
+        const ks = keyList(t);
+        const keys = ks.map((k) => k.pubkey);
+        if (!keys.includes(poolAddress)) continue;
+        const sig = t.transaction?.signatures?.[0];
+        if (sig === a.poolCreateSig) continue;
+        const vaultDelta = balDelta(t.meta, keys, meta.tokenVault);
+        if (!(vaultDelta < 0)) continue; // solo compras (salen fichas de la bóveda)
+        absorbed += -vaultDelta;
+        solIn += Math.max(0, balDelta(t.meta, keys, meta.solVault));
+        const signers = ks.filter((k) => k.signer).map((k) => k.pubkey);
+        if (signers.some((x) => creators.has(x))) cosigned = true;
+        for (const b of t.meta?.postTokenBalances || []) {
+          if (b.mint !== meta.mint || !b.owner || b.owner === poolAddress) continue;
+          const d = balDelta(t.meta, keys, keys[b.accountIndex]);
+          if (d > 0) {
+            buyers.set(b.owner, (buyers.get(b.owner) || 0) + d);
+            if (creators.has(b.owner)) cosigned = true;
+          }
+        }
+      }
+    }
+    a.sameSlotBuyers = [...buyers.keys()];
+    a.sameSlotAbsorbPct = round(Math.min(1, absorbed / initialTokens), 6);
+    a.sameSlotSolIn = round(solIn, 9);
+    a.buyerCosignedCreate = cosigned;
+    a.curveSweepPct = round(Math.min(1, (buyers.size ? Math.max(...buyers.values()) : 0) / initialTokens), 6);
+    // Concentración: mayor tenedor sin la bóveda del pool.
+    const la = await call("getTokenLargestAccounts", [meta.mint, { commitment: "confirmed" }]);
+    const top = (la?.value ?? []).filter((x) => x.address !== meta.tokenVault).map((x) => Number(x.uiAmountString ?? x.uiAmount ?? 0)).sort((x, y) => y - x)[0] ?? 0;
+    a.top1HolderPct = supplyUi > 0 ? round(top / supplyUi, 6) : null;
+  } catch (e) {
+    a.rpcError = rpc?.redact ? rpc.redact(e?.message || e) : redactRpcText(e?.message || e);
+    if (e?.notPumpSwap) a.poolNotPumpSwap = true;
+  }
+  a.auditLatencyMs = now() - t0;
+  a.rpcUsed = [...used];
+  const evaluation = evaluateAntiRug(a, { acceleration, contract: a.mint ?? candidate?.contract, rules });
+  a.layer1Status = evaluation.layer1Status;
+  a.layer2Status = evaluation.layer2Status;
+  a.flags = evaluation.flags;
+  return { antiRug: a, evaluation, meta };
+}
+
+/** Auditor con caché por poolAddress (solo resultados verificados; UNVERIFIED se reintenta en el siguiente ciclo). */
+export function createAntiRugAuditor({ rpc, officialMigrators = DEFAULT_OFFICIAL_MIGRATORS, rules = ANTIRUG_RULES, ttlMs = 10 * 60 * 1000, now = Date.now, audit = auditPumpSwapPool } = {}) {
+  const cache = new Map();
+  return {
+    cache,
+    async audit(candidate, { acceleration = null } = {}) {
+      const pool = candidate?.poolAddress;
+      const hit = cache.get(pool);
+      if (hit && now() - hit.atMs < ttlMs) {
+        const antiRug = structuredClone(hit.antiRug);
+        const evaluation = evaluateAntiRug(antiRug, { acceleration, contract: antiRug.mint ?? candidate?.contract, rules });
+        Object.assign(antiRug, { layer1Status: evaluation.layer1Status, layer2Status: evaluation.layer2Status, flags: evaluation.flags });
+        return { antiRug, evaluation, meta: hit.meta, cached: true };
+      }
+      const res = await audit({ rpc, poolAddress: pool, expectedMint: candidate?.contract ?? null, candidate, acceleration, officialMigrators, rules, now });
+      if (res.evaluation.layer2Status !== "UNVERIFIED") cache.set(pool, { atMs: now(), antiRug: structuredClone(res.antiRug), meta: res.meta });
+      for (const [k, v] of cache) if (now() - v.atMs >= ttlMs) cache.delete(k);
+      return { ...res, cached: false };
+    },
+  };
+}
+
+// ───────────────────────────── Persistencia: rejects.jsonl, ticks.jsonl y shadow-tracker.json ─────────────────────────────
+/** Añade una línea JSON (append-only) creando la carpeta si hace falta. */
+export function appendJsonl(file, obj) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.appendFileSync(file, JSON.stringify(obj) + "\n");
+}
+
+/** Crea (sin truncar) los archivos JSONL del volumen para que existan desde el arranque. */
+export function ensureDataFiles(files) {
+  for (const f of files) {
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.closeSync(fs.openSync(f, "a"));
+  }
+}
+
+/** Tick del vigilador con los campos de Brian: { tradeId, tsMs, price, poolSol, source: "ws"|"poll"|"fallback", stale }. */
+export function buildTick(trade, reading, { tsMs = Date.now(), error = null } = {}) {
+  if (reading && isPosNum(toNum(reading.price))) {
+    return { tradeId: trade.id, tsMs, price: reading.price, poolSol: reading.poolSol ?? null, source: reading.source ?? "poll", stale: false, shadow: trade.shadow === true, rpcUsed: reading.rpcUsed ?? null };
+  }
+  return { tradeId: trade.id, tsMs, price: isPosNum(trade.lastPrice) ? trade.lastPrice : null, poolSol: trade.lastPoolSol ?? null, source: "poll", stale: true, shadow: trade.shadow === true, error: error ?? "no_price" };
+}
+
+const emptyShadowState = () => ({ version: 1, updatedAtMs: null, rejectsCount: 0, followups: [], shadows: [], shadowedPools: {}, dedup: {}, flagStats: {} });
+const emptyFlagStat = () => ({ rejects: 0, shadowOpened: 0, shadowClosed: 0, shadowWins: 0, shadowLosses: 0, shadowPnlUsdTotal: 0, shadowPnlPctSum: 0, followup15mCount: 0, followup15mReturnSum: 0, followup24hCount: 0, followup24hReturnSum: 0 });
+
+/** Resumen por bandera: P&L sombra positivo = costo de oportunidad de la bandera; negativo = pérdida evitada. */
+export function summarizeFlagStats(flagStats) {
+  const out = {};
+  for (const [flag, s] of Object.entries(flagStats || {})) {
+    out[flag] = {
+      rejects: s.rejects,
+      shadowOpened: s.shadowOpened,
+      shadowClosed: s.shadowClosed,
+      shadowWins: s.shadowWins,
+      shadowLosses: s.shadowLosses,
+      shadowPnlUsdTotal: round(s.shadowPnlUsdTotal, 4),
+      shadowPnlPctAvg: s.shadowClosed ? round(s.shadowPnlPctSum / s.shadowClosed, 4) : null,
+      avgReturn15mPct: s.followup15mCount ? round(s.followup15mReturnSum / s.followup15mCount, 4) : null,
+      avgReturn24hPct: s.followup24hCount ? round(s.followup24hReturnSum / s.followup24hCount, 4) : null,
+      followup15mCount: s.followup15mCount,
+      followup24hCount: s.followup24hCount,
+      interpretation: s.shadowClosed ? (s.shadowPnlUsdTotal > 0 ? "opportunity_cost" : "loss_avoided") : null,
+    };
+  }
+  return out;
+}
+
+/**
+ * Registro de rechazados + seguimiento a +15 min y +24 h + compras sombra (fuera del libro principal).
+ * rejects.jsonl = eventos append-only (REJECT, FOLLOWUP, SHADOW_OPEN, SHADOW_CLOSE). shadow-tracker.json = estado durable (sobrevive reinicios).
+ */
+export function createRejectsStore({ rejectsFile, shadowFile, now = Date.now, followup15mMs = 15 * 60 * 1000, followup24hMs = 24 * 60 * 60 * 1000, dedupMs = 24 * 60 * 60 * 1000, maxPending = 5000, maxClosedShadows = 500, autoSave = true, log } = {}) {
+  let st = emptyShadowState();
+  try {
+    const raw = JSON.parse(fs.readFileSync(shadowFile, "utf8"));
+    if (raw && Array.isArray(raw.followups) && Array.isArray(raw.shadows)) st = { ...emptyShadowState(), ...raw };
+  } catch (e) {
+    if (e.code !== "ENOENT") {
+      try { fs.copyFileSync(shadowFile, shadowFile + ".corrupt-" + Date.now()); } catch {}
+      log?.error?.("shadow-tracker ilegible (" + e.message + "); se arranca vacío.");
+    }
+  }
+  let dirty = false;
+  const save = () => { st.updatedAtMs = now(); writeJsonAtomic(shadowFile, st); dirty = false; };
+  // autoSave=false (worker): rechazos/seguimientos marcan "sucio" y se escriben una vez por ciclo con flush() (evita reescribir el archivo por cada rechazo).
+  const touch = () => { if (autoSave) save(); else dirty = true; };
+  const fstat = (flag) => (st.flagStats[flag] ??= emptyFlagStat());
+  const flagsOf = (r) => [...new Set([...(r.reasons || []), ...(r.flags || [])])];
+  let dropped = 0;
+  const api = {
+    get state() { return st; },
+    save,
+    flush() { if (dirty) save(); return !dirty; },
+    /** Registra un rechazo (deduplicado por pool+motivos durante 24 h). Devuelve el registro o null si era duplicado. */
+    recordReject(rec) {
+      const t = now();
+      const reasons = Array.isArray(rec.reasons) && rec.reasons.length ? rec.reasons : [rec.reason ?? "UNKNOWN"];
+      const key = (rec.poolAddress ?? rec.contract ?? "?") + "|" + reasons.join(",");
+      for (const [k, v] of Object.entries(st.dedup)) if (t - v >= dedupMs) delete st.dedup[k];
+      if (st.dedup[key] && t - st.dedup[key] < dedupMs) return null;
+      st.dedup[key] = t;
+      const id = t + "-" + String(rec.poolAddress ?? rec.contract ?? "x").slice(0, 8) + "-" + (st.rejectsCount + 1);
+      const refPrice = isPosNum(toNum(rec.alertPrice)) ? toNum(rec.alertPrice) : isPosNum(toNum(rec.priceUsd)) ? toNum(rec.priceUsd) : null;
+      const line = {
+        type: "REJECT", id, tsMs: t, ts: toBogotaISO(t), reason: reasons[0], reasons, flags: rec.flags ?? [], retryable: rec.retryable === true,
+        contract: rec.contract ?? null, symbol: rec.symbol ?? null, chainId: rec.chainId ?? null, poolAddress: rec.poolAddress ?? null,
+        refPrice, values: rec.values ?? {}, antiRug: rec.antiRug ?? null,
+        followup15mDueMs: refPrice ? t + followup15mMs : null, followup24hDueMs: refPrice ? t + followup24hMs : null,
+      };
+      appendJsonl(rejectsFile, line);
+      st.rejectsCount++;
+      for (const f of flagsOf({ reasons, flags: line.flags })) fstat(f).rejects++;
+      if (refPrice && rec.contract) {
+        if (st.followups.length >= maxPending) { dropped++; }
+        else st.followups.push({ id, contract: rec.contract, chainId: rec.chainId ?? null, poolAddress: rec.poolAddress ?? null, symbol: rec.symbol ?? null, reasons, flags: line.flags, refPrice, createdMs: t, due15mMs: t + followup15mMs, due24hMs: t + followup24hMs, followup15m: null, followup24h: null });
+      }
+      touch();
+      return line;
+    },
+    dueFollowups(t = now(), limit = 90) {
+      const out = [];
+      for (const f of st.followups) {
+        if (!f.followup15m && t >= f.due15mMs) out.push({ f, horizon: "15m" });
+        else if (f.followup15m && !f.followup24h && t >= f.due24hMs) out.push({ f, horizon: "24h" });
+        if (out.length >= limit) break;
+      }
+      return out;
+    },
+    applyFollowup(id, horizon, price, { source = "dexscreener_followup", error = null } = {}) {
+      const t = now();
+      const f = st.followups.find((x) => x.id === id);
+      if (!f) return null;
+      const p = toNum(price);
+      const returnPct = isPosNum(p) && isPosNum(f.refPrice) ? round((p / f.refPrice - 1) * 100, 4) : null;
+      const res = { tsMs: t, price: isPosNum(p) ? p : null, returnPct, source, error };
+      if (horizon === "15m") f.followup15m = res; else f.followup24h = res;
+      appendJsonl(rejectsFile, { type: "FOLLOWUP", rejectId: id, horizon, tsMs: t, ts: toBogotaISO(t), contract: f.contract, poolAddress: f.poolAddress, refPrice: f.refPrice, ...res, reasons: f.reasons, flags: f.flags });
+      if (returnPct !== null) for (const fl of flagsOf(f)) {
+        const s = fstat(fl);
+        if (horizon === "15m") { s.followup15mCount++; s.followup15mReturnSum += returnPct; } else { s.followup24hCount++; s.followup24hReturnSum += returnPct; }
+      }
+      if (f.followup15m && f.followup24h) st.followups = st.followups.filter((x) => x.id !== id);
+      touch();
+      return res;
+    },
+    hasShadowForPool(pool) { return Boolean(st.shadowedPools[pool]); },
+    openShadows() { return st.shadows.filter((s) => s.status === "open"); },
+    addShadow(trade) {
+      st.shadows.push(trade);
+      st.shadowedPools[trade.poolAddress] = trade.entryTimeMs;
+      for (const f of trade.flags || []) fstat(f).shadowOpened++;
+      appendJsonl(rejectsFile, { type: "SHADOW_OPEN", tsMs: now(), ts: toBogotaISO(now()), tradeId: trade.id, shadow: true, contract: trade.contract, poolAddress: trade.poolAddress, entryPrice: trade.entryPrice, priceUnit: trade.priceUnit ?? null, flags: trade.flags ?? [] });
+      save();
+    },
+    onShadowClosed(trade) {
+      for (const f of trade.flags || []) {
+        const s = fstat(f);
+        s.shadowClosed++;
+        if (trade.resultUsd > 0) s.shadowWins++; else s.shadowLosses++;
+        s.shadowPnlUsdTotal += trade.resultUsd || 0;
+        s.shadowPnlPctSum += trade.resultPct || 0;
+      }
+      appendJsonl(rejectsFile, { type: "SHADOW_CLOSE", tsMs: now(), ts: toBogotaISO(now()), tradeId: trade.id, shadow: true, contract: trade.contract, poolAddress: trade.poolAddress, exitReason: trade.exitReason, exitPrice: trade.exitPrice, resultPct: trade.resultPct, resultUsd: trade.resultUsd, mfePct: trade.mfePct, maePct: trade.maePct, flags: trade.flags ?? [] });
+      const closed = st.shadows.filter((s) => s.status === "closed");
+      if (closed.length > maxClosedShadows) {
+        const drop = new Set(closed.slice(0, closed.length - maxClosedShadows).map((s) => s.id));
+        st.shadows = st.shadows.filter((s) => !drop.has(s.id));
+      }
+      save();
+    },
+    summary() {
+      return {
+        rejectsCount: st.rejectsCount,
+        shadowOpenCount: st.shadows.filter((s) => s.status === "open").length,
+        shadowClosedCount: st.shadows.filter((s) => s.status === "closed").length,
+        pendingFollowups: st.followups.reduce((n, f) => n + (f.followup15m ? 0 : 1) + (f.followup24h ? 0 : 1), 0),
+        followupsDroppedOverCap: dropped,
+        flagStats: summarizeFlagStats(st.flagStats),
+      };
+    },
+  };
+  return api;
+}
+
+/** Fija el precio de entrada al precio on-chain del pool (SOL por token) para que el stop −8 % se mida contra el pool. */
+export function applyPoolEntryPrice(trade, { price, poolSol = null, nowMs = Date.now(), priceUsd = null } = {}) {
+  if (!isPosNum(price)) throw new Error("precio de pool inválido");
+  Object.assign(trade, {
+    priceUnit: "SOL_PER_TOKEN",
+    entryPriceSource: "pumpswap_pool_solVault_div_tokenVault",
+    entryPriceUsdDexscreener: isPosNum(toNum(priceUsd)) ? toNum(priceUsd) : null,
+    entryPrice: price, peakPrice: price, prevTickPrice: price, lastPrice: price, maxPrice: price, minPrice: price,
+    entryPoolSol: poolSol, lastPoolSol: poolSol, lastValidPriceMs: nowMs, lastPriceSource: "poll",
+  });
+  return trade;
 }
 
 // ───────────────────────────── Configuración ─────────────────────────────
@@ -829,6 +1539,23 @@ export function getConfig(env = process.env) {
     solanaRpcUrl: (env.KAIRO_SOLANA_RPC_URL || "").trim(),   // opcional: suministro total, firmante del migrador, mismo slot
     rpcTimeoutMs: int(env.KAIRO_RPC_TIMEOUT_MS, 4000),
     rpcMaxPages: Math.max(1, Math.floor(int(env.KAIRO_RPC_MAX_PAGES, 5))),
+    // Capa on-chain de Brian
+    rejectsFile: env.KAIRO_REJECTS_FILE ? resolvePath(env.KAIRO_REJECTS_FILE) : path.join(dataDir, "rejects.jsonl"),
+    ticksFile: env.KAIRO_TICKS_FILE ? resolvePath(env.KAIRO_TICKS_FILE) : path.join(dataDir, "ticks.jsonl"),
+    shadowFile: env.KAIRO_SHADOW_FILE ? resolvePath(env.KAIRO_SHADOW_FILE) : path.join(dataDir, "shadow-tracker.json"),
+    ticksMaxBytes: int(env.KAIRO_TICKS_MAX_BYTES, 50 * 1024 * 1024),
+    rpc: rpcConfigFromEnv(env),
+    officialMigrators: (env.KAIRO_OFFICIAL_MIGRATORS || "").split(",").map((s) => s.trim()).filter(Boolean).length
+      ? (env.KAIRO_OFFICIAL_MIGRATORS || "").split(",").map((s) => s.trim()).filter(Boolean)
+      : [...DEFAULT_OFFICIAL_MIGRATORS],
+    blindExitMs: int(env.KAIRO_BLIND_EXIT_MS, 10000),
+    cbFailThreshold: Math.max(1, Math.floor(int(env.KAIRO_RPC_CB_FAIL_THRESHOLD, 3))),
+    cbStaleMs: int(env.KAIRO_RPC_CB_STALE_MS, 6000),
+    cbRecoveryMs: int(env.KAIRO_RPC_CB_RECOVERY_MS, 60000),
+    followupPollMs: int(env.KAIRO_FOLLOWUP_POLL_MS, 60000),
+    // Bases de API (descubrimiento/alertas y seguimiento; NUNCA precio de stop). Sobrescribibles solo para pruebas.
+    dexscreenerApi: (env.KAIRO_DEXSCREENER_API || "https://api.dexscreener.com").replace(/\/+$/, ""),
+    geckoApi: (env.KAIRO_GECKO_API || "https://api.geckoterminal.com").replace(/\/+$/, ""),
     mode: resolveMode(env).mode,
     offline: env.KAIRO_OFFLINE === "1",
     testCrashOnce: env.KAIRO_TEST_CRASH_ONCE === "1",
@@ -1113,6 +1840,7 @@ export function pairToCandidate(pair, cfg = { blockedLaunchers: [] }) {
     chainId: pair.chainId,
     dexId: pair.dexId,
     priceUsd: toNum(pair.priceUsd),
+    priceNative: toNum(pair.priceNative), // precio en SOL (DexScreener): solo para SOL/USD de realLiqUsd, nunca para el stop
     liquidityUsd: toNum(pair.liquidity?.usd),
     vol5m: toNum(pair.volume?.m5),
     vol1h: toNum(pair.volume?.h1),
@@ -1132,8 +1860,8 @@ function makeMarket(cfg) {
   return {
     async latestTokens() {
       const lists = await Promise.allSettled([
-        getJson("https://api.dexscreener.com/token-profiles/latest/v1", cfg.httpTimeoutMs),
-        getJson("https://api.dexscreener.com/token-boosts/latest/v1", cfg.httpTimeoutMs),
+        getJson(cfg.dexscreenerApi + "/token-profiles/latest/v1", cfg.httpTimeoutMs),
+        getJson(cfg.dexscreenerApi + "/token-boosts/latest/v1", cfg.httpTimeoutMs),
       ]);
       const out = [];
       for (const r of lists) if (r.status === "fulfilled" && Array.isArray(r.value)) out.push(...r.value);
@@ -1144,22 +1872,36 @@ function makeMarket(cfg) {
       const pairs = [];
       for (let i = 0; i < addresses.length; i += 30) {
         const chunk = addresses.slice(i, i + 30);
-        const data = await getJson(`https://api.dexscreener.com/tokens/v1/${chainId}/${chunk.join(",")}`, cfg.httpTimeoutMs);
+        const data = await getJson(`${cfg.dexscreenerApi}/tokens/v1/${chainId}/${chunk.join(",")}`, cfg.httpTimeoutMs);
         if (Array.isArray(data)) pairs.push(...data);
       }
       return pairs;
     },
     async directPoolPrice(trade) {
-      const data = await getJson(`https://api.dexscreener.com/latest/dex/pairs/${trade.chainId}/${trade.poolAddress}`, cfg.priceTimeoutMs);
+      const data = await getJson(`${cfg.dexscreenerApi}/latest/dex/pairs/${trade.chainId}/${trade.poolAddress}`, cfg.priceTimeoutMs);
       const pair = data?.pairs?.[0] ?? data?.pair;
       return toNum(pair?.priceUsd);
+    },
+    async followupPrices(chainId, contracts) {
+      const out = new Map();
+      for (let i = 0; i < contracts.length; i += 30) {
+        const chunk = contracts.slice(i, i + 30);
+        const data = await getJson(cfg.dexscreenerApi + "/tokens/v1/" + chainId + "/" + chunk.join(","), cfg.httpTimeoutMs);
+        for (const p of Array.isArray(data) ? data : []) {
+          const c = p?.baseToken?.address;
+          if (!c) continue;
+          if (!out.has(c)) out.set(c, []);
+          out.get(c).push(p);
+        }
+      }
+      return out;
     },
     async entryOnchain(cand) {
       return fetchSolanaEntryOnchain({ rpcUrl: cfg.solanaRpcUrl, mint: cand.contract, poolAddress: cand.poolAddress, timeoutMs: cfg.rpcTimeoutMs, maxPages: cfg.rpcMaxPages });
     },
     async geckoRecentSellers(trade) {
       const net = GECKO_NETWORK[trade.chainId] || trade.chainId;
-      const data = await getJson(`https://api.geckoterminal.com/api/v2/networks/${net}/pools/${trade.poolAddress}/trades`, cfg.geckoTimeoutMs);
+      const data = await getJson(`${cfg.geckoApi}/api/v2/networks/${net}/pools/${trade.poolAddress}/trades`, cfg.geckoTimeoutMs);
       const since = Date.now() - cfg.sellersWindowMs;
       return (data?.data || [])
         .map((d) => d.attributes || {})
@@ -1176,6 +1918,30 @@ async function runWorker() {
   const market = makeMarket(cfg);
   const rules = cfg.rules;
   const telegram = createTelegramNotifier({ ...cfg.telegram, log });
+  // Capa on-chain (Brian): RPC con respaldo, circuit breaker, precio del pool, antiRug fail-closed, rechazados + sombra.
+  const rpcCfg = cfg.rpc;
+  const rpc = createSolanaRpc({ endpoints: rpcCfg.endpoints, timeoutMs: rpcCfg.timeoutMs, heavyTimeoutMs: rpcCfg.heavyTimeoutMs, secrets: rpcCfg.secrets });
+  const breaker = createRpcCircuitBreaker({ failThreshold: cfg.cbFailThreshold, staleMs: cfg.cbStaleMs, recoveryMs: cfg.cbRecoveryMs });
+  const poolReader = createPoolPriceReader({ rpc, breaker });
+  const auditor = createAntiRugAuditor({ rpc, officialMigrators: cfg.officialMigrators });
+  try { ensureDataFiles([cfg.rejectsFile, cfg.ticksFile]); } catch (e) { log.error("No se pudieron crear rejects.jsonl / ticks.jsonl: " + e.message); }
+  const store = createRejectsStore({ rejectsFile: cfg.rejectsFile, shadowFile: cfg.shadowFile, autoSave: false, log });
+  try { if (!fs.existsSync(cfg.shadowFile)) store.save(); } catch (e) { log.error("No se pudo crear shadow-tracker.json: " + e.message); }
+  let ticksWritten = 0;
+  const writeTick = (tick) => {
+    try { rotateLogIfNeeded(cfg.ticksFile, cfg.ticksMaxBytes, 3); appendJsonl(cfg.ticksFile, tick); ticksWritten++; }
+    catch (e) { log.error("No se pudo escribir tick: " + e.message); }
+  };
+  const candValues = (cand, extra = {}) => ({
+    priceUsd: cand.priceUsd ?? null, alertPrice: cand.alertPrice ?? null, liquidityUsd: cand.liquidityUsd ?? null, vol5m: cand.vol5m ?? null, vol1h: cand.vol1h ?? null,
+    acceleration: computeAcceleration(cand.vol5m, cand.vol1h), priceChange5mPct: cand.priceChange5mPct ?? null, priceChange1hPct: cand.priceChange1hPct ?? null,
+    m5Buys: cand.m5Buys ?? null, m5Sells: cand.m5Sells ?? null, fdv: cand.fdv ?? null, dexId: cand.dexId ?? null, poolCreatedAtMs: cand.dexScreenerPoolCreatedAt ?? null, ...extra,
+  });
+  const recordReject = (cand, reasons, { flags = [], retryable = false, antiRug = null, metrics = null, extra = {} } = {}) => {
+    try {
+      return store.recordReject({ reasons, flags, retryable, antiRug, contract: cand.contract, symbol: cand.symbol, chainId: cand.chainId, poolAddress: cand.poolAddress, alertPrice: cand.alertPrice, priceUsd: cand.priceUsd, values: candValues(cand, { metrics, ...extra }) });
+    } catch (e) { log.error("No se pudo registrar rechazo en rejects.jsonl: " + e.message); return null; }
+  };
   const startedAt = Date.now();
   const restarts = Number(process.env.KAIRO_WORKER_RESTARTS || 0);
   let book = loadBook(cfg.bookFile, log);
@@ -1234,6 +2000,28 @@ async function runWorker() {
       openPositions: openTrades().map((t) => ({ symbol: t.symbol, contract: t.contract, entryPrice: t.entryPrice, lastPrice: t.lastPrice, peakPrice: t.peakPrice ?? null, trailingActivated: t.trailingActivated === true, trailingStopPrice: t.trailingStopPrice ?? null, entryTime: t.entryTime })),
       openCount: openTrades().length,
       closedCount: book.trades.filter((t) => t.status === "closed").length,
+      noBuy: breaker.snapshot().noBuy,
+      rpcDegraded: breaker.snapshot().rpcDegraded,
+      rpc: {
+        primary: rpc.primary,
+        fallback: rpc.fallback,
+        endpoints: rpc.endpoints,
+        heliusConfigured: rpcCfg.endpoints.some((e) => e.label === "helius"),
+        wsConfigured: rpcCfg.wsConfigured,
+        timeoutMs: rpcCfg.timeoutMs,
+        probing: !cfg.offline,
+        circuitBreaker: breaker.snapshot(),
+        calls: rpc.stats.calls,
+        failures: rpc.stats.failures,
+        fallbackUsed: rpc.stats.fallbackUsed,
+        lastRpcUsed: rpc.stats.lastRpcUsed,
+        lastLatencyMs: rpc.stats.lastLatencyMs,
+        lastError: rpc.stats.lastError,
+      },
+      antiRug: { failClosed: true, officialMigrators: cfg.officialMigrators, cachedPools: auditor.cache.size },
+      stopLoss: { priceSource: "pumpswap_pool_getMultipleAccounts_confirmed", pollMs: cfg.exitPollMs, stopPct: -8, blindExitMs: cfg.blindExitMs },
+      persistence: { dataDir: cfg.dataDir, tradesFile: cfg.bookFile, rejectsFile: cfg.rejectsFile, ticksFile: cfg.ticksFile, shadowFile: cfg.shadowFile, ticksWritten },
+      ...store.summary(),
       lastError: state.lastError,
       heartbeatAgeSec: Math.round(ageMs / 1000),
       heartbeatFresh: fresh,
@@ -1244,13 +2032,16 @@ async function runWorker() {
   };
   const writeHeartbeat = () => {
     lastHeartbeatWriteMs = Date.now();
+    try { if (store.openShadows().length) store.save(); else store.flush(); } catch (e) { log.error("No se pudo guardar shadow-tracker.json: " + e.message); } // sobrevive reinicios
     try { writeJsonAtomic(cfg.heartbeatFile, healthPayload()); } catch (e) { log.error(`No se pudo escribir heartbeat: ${e.message}`); }
   };
 
   if (telegram.configured) log.info("Alertas de Telegram activas (TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID configurados).");
   else log.warn(TELEGRAM_DISABLED_NOTICE);
   log.info(`Reglas: flujo comprador >= ${Math.round(rules.minBuyRatio * 100)} % y >= ${rules.minM5Buys} compras en 5m · trailing desde +${rules.trailingActivatePct} % (suelo +${rules.trailingFloorPct} %, ${rules.trailingDropPct} % bajo el máximo) · stop -8 % · emergencia -25 %.`);
-  log.info(`Filtros: solo contratos "${rules.pumpSuffix}" ${rules.onlyPumpSuffix ? "ACTIVO" : "desactivado"} · aceleración >= ${rules.maxAccelerationExclusive}× bloqueada · piso de liquidez $${rules.minLiquidityUsd > 0 ? rules.minLiquidityUsd : rules.liquidityMultiple * cfg.entrySizeUsd} (control de ejecución) · suministro en pool >= ${rules.layer2SupplyTriggerPct} % dispara capa 2 (sin bloqueo automático) · RPC Solana ${cfg.solanaRpcUrl ? "configurado" : "no configurado (migrador/mismo slot = null)"}.`);
+  log.info(`Filtros: solo contratos "${rules.pumpSuffix}" ${rules.onlyPumpSuffix ? "ACTIVO" : "desactivado"} · aceleración >= ${rules.maxAccelerationExclusive}× bloqueada · piso de liquidez $${rules.minLiquidityUsd > 0 ? rules.minLiquidityUsd : rules.liquidityMultiple * cfg.entrySizeUsd} (control de ejecución) · suministro en pool >= ${rules.layer2SupplyTriggerPct} % dispara capa 2 (sin bloqueo automático) · antiRug on-chain fail-closed (ver línea RPC Solana).`);
+  log.info("RPC Solana: primario " + rpc.primary + " · respaldo " + rpc.fallback + " · timeout " + rpcCfg.timeoutMs + " ms + 1 reintento · WS " + (rpcCfg.wsConfigured ? "configurado (no usado: polling cada 2 s)" : "no configurado") + " · antiRug FAIL-CLOSED · stop -8 % con precio on-chain del pool (solVault/tokenVault) · circuit breaker " + cfg.cbFailThreshold + " fallos / >" + cfg.cbStaleMs + " ms → noBuy, recupera tras " + cfg.cbRecoveryMs + " ms sanos · RPC_BLIND_EXIT > " + cfg.blindExitMs + " ms.");
+  log.info("Persistencia: " + cfg.bookFile + " · " + cfg.rejectsFile + " · " + cfg.ticksFile + " · " + cfg.shadowFile);
   log.info(`Worker arrancado (reinicio #${restarts}) en modo PAPEL. Escáner cada ${cfg.scanIntervalMs} ms, vigilador cada ${cfg.exitPollMs} ms. Libro: ${cfg.bookFile} (${book.trades.length} operaciones, ${openTrades().length} abiertas).`);
 
   // ── Escáner
@@ -1288,7 +2079,7 @@ async function runWorker() {
       if (stopping) break;
       const cand = pairToCandidate(pair, cfg);
       const pumpChk = checkPumpContract(cand.contract, rules);
-      if (!pumpChk.ok) { stats.rejected[pumpChk.reason] = (stats.rejected[pumpChk.reason] || 0) + 1; continue; } // ni alerta ni compra
+      if (!pumpChk.ok) { stats.rejected[pumpChk.reason] = (stats.rejected[pumpChk.reason] || 0) + 1; recordReject(cand, [pumpChk.reason]); continue; } // ni alerta ni compra
       const acc = checkAcceleration(cand.vol5m, cand.vol1h, rules);
       const akey = `${cand.chainId}:${cand.poolAddress}`;
       if (acc.ok && !alerts.has(akey) && isPosNum(cand.priceUsd)) {
@@ -1299,6 +2090,7 @@ async function runWorker() {
       const alert = alerts.get(akey);
       if (!alert) {
         stats.rejected[acc.reason] = (stats.rejected[acc.reason] || 0) + 1;
+        recordReject(cand, [acc.reason]);
         continue; // sin alerta de aceleración no se evalúa compra
       }
       cand.alertPrice = alert.alertPrice;
@@ -1306,6 +2098,7 @@ async function runWorker() {
       const ev = evaluateEntry(cand, { nowMs: Date.now(), trades: book.trades, entrySizeUsd: cfg.entrySizeUsd, rules });
       if (!ev.pass) {
         for (const r of ev.reasons) stats.rejected[r] = (stats.rejected[r] || 0) + 1;
+        recordReject(cand, ev.reasons, { metrics: ev.metrics });
         const sig = ev.reasons.join(",");
         if (lastReasons.get(akey) !== sig) {
           lastReasons.set(akey, sig);
@@ -1315,13 +2108,51 @@ async function runWorker() {
       }
       if (cfg.maxOpen > 0 && openTrades().length >= cfg.maxOpen) {
         stats.rejected.MAX_OPEN_REACHED = (stats.rejected.MAX_OPEN_REACHED || 0) + 1;
+        recordReject(cand, ["MAX_OPEN_REACHED"], { metrics: ev.metrics });
         continue;
       }
-      let onchain = null;
-      if (cfg.solanaRpcUrl && cand.chainId === "solana") {
-        try { onchain = await market.entryOnchain(cand); } catch (e) { log.warn(`RPC de Solana no disponible para ${cand.symbol}: ${redactSecrets(e.message, cfg.solanaRpcUrl)}`); }
+      // antiRug FAIL-CLOSED: sin RPC sano / sin datos verificados no hay compra (se reintenta en el siguiente ciclo).
+      const cbSnap = breaker.evaluate(Date.now());
+      if (cbSnap.noBuy) {
+        stats.rejected[REJECT_REASONS.rpcDegraded] = (stats.rejected[REJECT_REASONS.rpcDegraded] || 0) + 1;
+        recordReject(cand, [REJECT_REASONS.rpcDegraded], { retryable: true, metrics: ev.metrics, extra: { circuitBreaker: cbSnap } });
+        continue; // la alerta se conserva: reintenta en el siguiente ciclo
       }
-      const trade = createTrade(cand, ev, { nowMs: Date.now(), sizeUsd: cfg.entrySizeUsd, rules, onchain });
+      const audit = await auditor.audit(cand, { acceleration: ev.metrics.acceleration });
+      const ar = audit.antiRug;
+      const arEval = audit.evaluation;
+      if (!arEval.allowBuy) {
+        if (arEval.retryable) {
+          stats.rejected[REJECT_REASONS.unverified] = (stats.rejected[REJECT_REASONS.unverified] || 0) + 1;
+          if (lastReasons.get(akey) !== REJECT_REASONS.unverified) {
+            lastReasons.set(akey, REJECT_REASONS.unverified);
+            log.warn("ANTIRUG UNVERIFIED " + cand.symbol + " (" + cand.contract + "): NO compra (fail-closed), se reintenta · " + (ar.rpcError || ar.flags.join(",")) + " · latencia " + ar.auditLatencyMs + " ms");
+          }
+          recordReject(cand, [REJECT_REASONS.unverified], { flags: ar.flags, retryable: true, antiRug: ar, metrics: ev.metrics });
+          continue;
+        }
+        stats.rejected[REJECT_REASONS.blocked] = (stats.rejected[REJECT_REASONS.blocked] || 0) + 1;
+        recordReject(cand, [REJECT_REASONS.blocked], { flags: arEval.blockingFlags, antiRug: ar, metrics: ev.metrics });
+        log.info("ANTIRUG BLOCKED " + cand.symbol + " (" + cand.contract + ") pool " + cand.poolAddress + ": " + arEval.blockingFlags.join(","));
+        alerts.delete(akey);
+        if (!store.hasShadowForPool(cand.poolAddress) && audit.meta && isPosNum(audit.meta.price)) {
+          const sh = createTrade(cand, ev, { nowMs: Date.now(), sizeUsd: cfg.entrySizeUsd, rules });
+          sh.id = "shadow-" + sh.id;
+          sh.shadow = true;
+          sh.flags = arEval.blockingFlags;
+          sh.antiRug = ar;
+          applyPoolEntryPrice(sh, { price: audit.meta.price, poolSol: ar.poolSol, nowMs: Date.now(), priceUsd: cand.priceUsd });
+          poolReader.prime(cand.poolAddress, audit.meta);
+          store.addShadow(sh);
+          log.info("COMPRA SOMBRA " + sh.symbol + " (" + sh.contract + ") a " + sh.entryPrice + " SOL/ficha · banderas " + sh.flags.join(",") + " (fuera del P&L principal)");
+        }
+        continue;
+      }
+      const trade = createTrade(cand, ev, { nowMs: Date.now(), sizeUsd: cfg.entrySizeUsd, rules, onchain: null });
+      trade.antiRug = ar;
+      trade.flags = ar.flags;
+      applyPoolEntryPrice(trade, { price: audit.meta.price, poolSol: ar.poolSol, nowMs: Date.now(), priceUsd: cand.priceUsd });
+      poolReader.prime(cand.poolAddress, audit.meta);
       book.trades.push(trade);
       persist();
       alerts.delete(akey);
@@ -1336,30 +2167,73 @@ async function runWorker() {
 
   // ── Vigilador
   async function watchOnce() {
+    if (cfg.offline) return; // sin red: no hay lecturas on-chain
     const open = openTrades();
-    await Promise.all(open.map(async (trade) => {
+    const shadows = store.openShadows();
+    const all = [...open, ...shadows];
+    if (all.length === 0) {
+      // Sonda de salud del RPC (getSlot) para que el circuit breaker refleje el estado real aunque no haya posiciones.
+      try { await rpc.call("getSlot", [{ commitment: "confirmed" }]); breaker.recordSuccess(Date.now()); } catch { breaker.recordFailure(Date.now()); }
+    }
+    await Promise.all(all.map(async (trade) => {
       if (inFlight.has(trade.id)) return;
       inFlight.add(trade.id);
       try {
         const { events } = await evaluateExit(trade, {
           nowMs: Date.now(),
-          fetchDirectPoolPrice: (t) => market.directPoolPrice(t),
+          fetchDirectPoolPrice: async (t) => {
+            try {
+              const r = await poolReader.read(t.poolAddress);
+              writeTick(buildTick(t, r, { tsMs: r.tsMs }));
+              return r;
+            } catch (e) {
+              writeTick(buildTick(t, null, { tsMs: Date.now(), error: rpc.redact(e?.message || e) }));
+              throw e;
+            }
+          },
           fetchGeckoRecentSellers: (t) => market.geckoRecentSellers(t),
           rules,
           log,
+          blindExitMs: cfg.blindExitMs,
         });
         for (const e of events) {
-          if (e.type === "TRAILING_ACTIVATED") log.info(`TRAILING ACTIVO ${trade.symbol} a ${e.price} · máximo ${e.peakPrice} · stop trailing ${e.trailingStopPrice}`);
+          if (e.type === "TRAILING_ACTIVATED") log.info("TRAILING ACTIVO " + (trade.shadow ? "[SOMBRA] " : "") + trade.symbol + " a " + e.price + " · máximo " + e.peakPrice + " · stop trailing " + e.trailingStopPrice);
           if (e.type === "CLOSE") {
-            log.info(`CIERRE ${trade.symbol} por ${e.reason} a ${e.price} · resultado ${trade.resultPct}% ($${trade.resultUsd}) · MFE ${trade.mfePct}% · MAE ${trade.maePct}% · caída máx/tick ${trade.maxTickDropPct}%`);
-            void telegram.notifyClose(trade).catch(() => {}); // nunca bloquea ni tumba el vigilador
+            log.info("CIERRE " + (trade.shadow ? "[SOMBRA] " : "") + trade.symbol + " por " + e.reason + " a " + e.price + " · resultado " + trade.resultPct + "% ($" + trade.resultUsd + ") · MFE " + trade.mfePct + "% · MAE " + trade.maePct + "%" + (trade.stopGapPct != null ? " · stopGap " + trade.stopGapPct + "%" : ""));
+            if (trade.shadow) store.onShadowClosed(trade);
+            else void telegram.notifyClose(trade).catch(() => {}); // nunca bloquea ni tumba el vigilador
           }
         }
-        if (events.some((e) => e.type === "CLOSE")) persist();
+        if (events.some((e) => e.type === "CLOSE") && !trade.shadow) persist();
       } finally {
         inFlight.delete(trade.id);
       }
     }));
+    breaker.evaluate(Date.now());
+  }
+
+  // ── Seguimiento de rechazados a +15 min y +24 h (precio DexScreener: solo seguimiento, nunca stop).
+  async function followupOnce() {
+    if (cfg.offline) return;
+    const due = store.dueFollowups(Date.now(), 90);
+    if (!due.length) return;
+    const byChain = new Map();
+    for (const d of due) {
+      const c = d.f.chainId || "solana";
+      if (!byChain.has(c)) byChain.set(c, []);
+      byChain.get(c).push(d);
+    }
+    for (const [chain, items] of byChain) {
+      let pairsBy;
+      try { pairsBy = await market.followupPrices(chain, [...new Set(items.map((d) => d.f.contract))]); }
+      catch (e) { log.warn("Seguimiento: DexScreener no respondió (" + e.message + "); se reintenta."); continue; }
+      for (const { f, horizon } of items) {
+        const pairs = pairsBy.get(f.contract) || [];
+        const pair = pairs.find((p) => p.pairAddress === f.poolAddress) || [...pairs].sort((x, y) => (toNum(y.liquidity?.usd) || 0) - (toNum(x.liquidity?.usd) || 0))[0];
+        const price = toNum(pair?.priceUsd);
+        store.applyFollowup(f.id, horizon, isPosNum(price) ? price : null, { error: isPosNum(price) ? null : "no_price_dexscreener" });
+      }
+    }
   }
 
   function loop(name, intervalMs, fn, onDone) {
@@ -1379,6 +2253,7 @@ async function runWorker() {
   const timers = {};
   loop("escáner", cfg.scanIntervalMs, scanOnce, () => { state.lastScanAt = Date.now(); state.scanCycles++; });
   loop("vigilador", cfg.exitPollMs, watchOnce, () => { state.lastWatchAt = Date.now(); state.watchCycles++; });
+  loop("seguimiento", cfg.followupPollMs, followupOnce, () => {});
   writeHeartbeat();
   const hb = setInterval(writeHeartbeat, cfg.heartbeatMs);
 
@@ -1404,6 +2279,7 @@ async function runWorker() {
     log.info(`Worker recibió ${sig}: deteniendo escáner y vigilador, guardando libro.`);
     for (const t of Object.values(timers)) clearTimeout(t);
     clearInterval(hb);
+    try { store.save(); } catch {}
     try { persist(); } catch (e) { log.error(`No se pudo guardar el libro al salir: ${e.message}`); }
     const hbFinal = { ...healthPayload(), ok: false, stoppedAt: toBogotaISO(Date.now()) };
     try { writeJsonAtomic(cfg.heartbeatFile, hbFinal); } catch {}
@@ -1548,6 +2424,35 @@ async function runStop() {
   process.exitCode = 1;
 }
 
+// ───────────────────────────── Replay on-chain de un pool (auditoría antiRug real contra el RPC) ─────────────────────────────
+async function runReplayPool(args) {
+  const i = args.indexOf("--replay-pool");
+  const pool = args[i + 1] && !args[i + 1].startsWith("--") ? args[i + 1] : "";
+  const mi = args.indexOf("--mint");
+  const mint = mi >= 0 && args[mi + 1] ? args[mi + 1] : null;
+  if (!pool) { console.error("Uso: node kairo.js --replay-pool <poolAddress> [--mint <mint>]"); process.exitCode = 1; return; }
+  const cfg = getConfig();
+  const rpc = createSolanaRpc({ endpoints: cfg.rpc.endpoints, timeoutMs: cfg.rpc.timeoutMs, heavyTimeoutMs: cfg.rpc.heavyTimeoutMs, secrets: cfg.rpc.secrets });
+  // DexScreener solo aporta dsLiqUsd y SOL/USD (para realLiqUsd); si falla, esos campos quedan en null.
+  let candidate = null;
+  let dexscreener = "not_fetched";
+  try {
+    const data = await getJson(cfg.dexscreenerApi + "/latest/dex/pairs/solana/" + pool, cfg.httpTimeoutMs);
+    const pair = data?.pairs?.[0] ?? data?.pair ?? null;
+    if (pair) { candidate = pairToCandidate(pair, cfg); dexscreener = "ok"; } else dexscreener = "pair_not_found";
+  } catch (e) { dexscreener = "error: " + e.message; }
+  const res = await auditPumpSwapPool({ rpc, poolAddress: pool, expectedMint: mint, candidate, officialMigrators: cfg.officialMigrators });
+  const out = {
+    replay: true, mode: "paper", at: toBogotaISO(Date.now()), poolAddress: pool,
+    rpcEndpoints: rpc.endpoints, officialMigrators: cfg.officialMigrators, dexscreener,
+    antiRug: res.antiRug,
+    evaluation: res.evaluation,
+    poolPriceSolPerToken: res.meta?.price ?? null,
+    rpcStats: { calls: rpc.stats.calls, ok: rpc.stats.ok, failures: rpc.stats.failures, fallbackUsed: rpc.stats.fallbackUsed },
+  };
+  console.log(rpc.redact(JSON.stringify(out, null, 2)));
+}
+
 // ───────────────────────────── Entrada ─────────────────────────────
 function isMain() {
   try { return process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename); } catch { return false; }
@@ -1556,7 +2461,8 @@ function isMain() {
 if (isMain()) {
   const args = process.argv.slice(2);
   if (!args.includes("--status") && !args.includes("--stop") && !args.includes("--telegram-chat-id")) enforceModeOrExit();
-  if (args.includes("--worker")) runWorker();
+  if (args.includes("--replay-pool")) runReplayPool(args).catch((e) => { console.error("Error en replay: " + redactRpcText(e?.message || e, getConfig().rpc.secrets)); process.exitCode = 1; });
+  else if (args.includes("--worker")) runWorker();
   else if (args.includes("--daemon")) runDaemon();
   else if (args.includes("--status")) runStatus();
   else if (args.includes("--stop")) runStop();
